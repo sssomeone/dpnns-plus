@@ -768,7 +768,7 @@ private:
     double gridLo[3] = {0, 0, 0}, gridStep[3] = {1, 1, 1};
 
     struct Step { uint32_t rank, node; };
-    static constexpr uint32_t kPathSlots = 32;
+    static constexpr uint32_t kPathSlots = 16;
 
     // Greedy walk of (px, py, pz) from `cur`, a node on its walk: move to the
     // first successor (in rank order) that is closer, until none is.
@@ -805,14 +805,15 @@ private:
     // The same walk, recording the nodes met in `out` (at most kPathSlots;
     // past that the last slot keeps the deepest node, which keeps the record
     // sorted by rank).  Returns the count.
-    uint32_t walkRecord(double px, double py, double pz, uint32_t cur, Step* out) const {
+    // The scan of `cur` begins at edge `first`.
+    uint32_t walkRecord(double px, double py, double pz, uint32_t cur, uint32_t first, Step* out) const {
         double minDis = sqDist(nodes[cur].x, nodes[cur].y, nodes[cur].z, px, py, pz);
         uint32_t count = 0;
         out[count++] = {rank[cur], cur};
         for (bool moved = true; moved;) {
             moved = false;
             const uint32_t end = nodes[cur].endChild;
-            for (uint32_t i = nodes[cur].firstChild; i < end; ++i) {
+            for (uint32_t i = first; i < end; ++i) {
                 const uint32_t c = children[i];
                 const double d = sqDist(nodes[c].x, nodes[c].y, nodes[c].z, px, py, pz);
                 if (d < minDis) {
@@ -820,6 +821,7 @@ private:
                     cur = c;
                     moved = true;
                     out[count < kPathSlots ? count++ : kPathSlots - 1] = {rank[c], c};
+                    first = nodes[c].firstChild;
                     break;
                 }
             }
@@ -831,9 +833,11 @@ private:
     // deepest node on the walks of all eight corners.  With G even, the G/2
     // grid is computed first.  A corner lies in up to eight coarse cells, and
     // the start nodes of all of them are on its walk; the walk begins at the
-    // shallowest of them.  Every fine cell lies in one coarse cell, whose start
-    // node its eight corners share, so the deepest node they share comes after
-    // the beginning of each of their records.
+    // shallowest of them, and its scan there begins at the first edge to scan
+    // of that coarse cell (below), which holds for every point of the cell.
+    // Every fine cell lies in one coarse cell, whose start node its eight
+    // corners share, so the deepest node they share comes after the beginning
+    // of each of their records.
     //
     // With `skip`, also the first edge of each start node s to scan.  The
     // points closer to a successor y than to s form an open half-space, and a
@@ -844,18 +848,20 @@ private:
     // eight walks end at s, the whole list is skipped.
     void gridStarts(int G, const double step[3], std::vector<uint32_t>& start,
                     std::vector<uint32_t>* skip = nullptr) const {
-        std::vector<uint32_t> coarse;
+        std::vector<uint32_t> coarse, coarseSkip;
         const int Gc = (G % 2 == 0 && G / 2 >= 8) ? G / 2 : 0;
         if (Gc) {
             const double coarseStep[3] = {2 * step[0], 2 * step[1], 2 * step[2]};
-            gridStarts(Gc, coarseStep, coarse);
+            gridStarts(Gc, coarseStep, coarse, &coarseSkip);
         }
         const std::size_t C = std::size_t(G) + 1;
         auto coarse_cell = [&](std::size_t i, std::size_t j, std::size_t k) {
             const std::size_t c = std::size_t(Gc) - 1;
             return std::min(i, c) + std::min(j, c) * Gc + std::min(k, c) * std::size_t(Gc) * Gc;
         };
-        // Shallowest start among the coarse cells that contain grid point (i, j, k).
+        // Shallowest start among the coarse cells that contain grid point
+        // (i, j, k), and the first edge to scan there: the largest among the
+        // coarse cells with that start, as each holds for the point.
         auto corner_start = [&](std::size_t i, std::size_t j, std::size_t k) {
             std::size_t lo[3], hi[3];
             const std::size_t idx[3] = {i, j, k};
@@ -863,14 +869,17 @@ private:
                 hi[a] = std::min(idx[a] / 2, std::size_t(Gc) - 1);
                 lo[a] = (idx[a] % 2 == 0 && idx[a] > 0) ? idx[a] / 2 - 1 : hi[a];
             }
-            uint32_t best = coarse[coarse_cell(hi[0], hi[1], hi[2])];
+            const std::size_t first = coarse_cell(hi[0], hi[1], hi[2]);
+            uint32_t best = coarse[first], edge = coarseSkip[first];
             for (std::size_t x = lo[0]; x <= hi[0]; ++x)
                 for (std::size_t y = lo[1]; y <= hi[1]; ++y)
                     for (std::size_t z = lo[2]; z <= hi[2]; ++z) {
-                        const uint32_t v = coarse[coarse_cell(x, y, z)];
-                        if (rank[v] < rank[best]) best = v;
+                        const std::size_t cc = coarse_cell(x, y, z);
+                        const uint32_t v = coarse[cc];
+                        if (rank[v] < rank[best]) { best = v; edge = coarseSkip[cc]; }
+                        else if (v == best) edge = std::max(edge, coarseSkip[cc]);
                     }
-            return best;
+            return std::pair<uint32_t, uint32_t>(best, edge);
         };
         // Uninitialized: the walks write what the cells read.
         std::unique_ptr<Step[]> path_store(new Step[C * C * C * kPathSlots]);
@@ -881,10 +890,11 @@ private:
             [&](const tbb::blocked_range<std::size_t>& r) {
                 for (std::size_t c = r.begin(); c != r.end(); ++c) {
                     const std::size_t i = c % C, j = (c / C) % C, k = c / (C * C);
-                    const uint32_t from = Gc ? corner_start(i, j, k) : root;
+                    const auto from = Gc ? corner_start(i, j, k)
+                                         : std::pair<uint32_t, uint32_t>(root, nodes[root].firstChild);
                     lengths[c] = static_cast<uint8_t>(walkRecord(
                         gridLo[0] + step[0] * double(i), gridLo[1] + step[1] * double(j),
-                        gridLo[2] + step[2] * double(k), from, paths + c * kPathSlots));
+                        gridLo[2] + step[2] * double(k), from.first, from.second, paths + c * kPathSlots));
                 }
             });
         start.assign(std::size_t(G) * G * G, root);

@@ -55,6 +55,19 @@ std::vector<std::uint32_t> nn  = index.query(queries);         // batch, one id 
 std::vector<std::uint32_t> knn = index.query_knn(queries, 8);  // 8 ids per query
 ```
 
+The start grid covers the bounding box of the points scaled by 2 about its
+center, with its resolution chosen from the number of points. When the queries
+lie farther out, or for a finer grid, set it at construction; results do not
+change, only the speed:
+
+```cpp
+dpnn::GridOptions grid;
+grid.resolution = 96;    // cells per axis (0: from the size, -1: no grid)
+grid.extent = 10.0;      // grid box = data box scaled by 10 about its center
+// or an explicit box: grid.box_min = {...}; grid.box_max = {...};
+dpnn::NearestNeighbor index(points, /*threads=*/0, grid);
+```
+
 Link with `add_subdirectory(dpnns-plus)` and `target_link_libraries(app PRIVATE dpnn)`.
 See `include/dpnn/dpnn.hpp` for the full interface.
 

@@ -50,6 +50,8 @@
 
 namespace {
 
+using dpnn::GridOptions;
+
 // Filtered exact predicates: with inexact orientation and in-sphere tests the
 // insertion can loop forever on point sets with many cospherical points.
 using K       = CGAL::Exact_predicates_inexact_constructions_kernel;
@@ -361,7 +363,7 @@ inline double sqDist(double ax, double ay, double az, double bx, double by, doub
 // ============================================================================
 class DpnnCore {
 public:
-    DpnnCore(const std::vector<Vec3>& input, int threads) {
+    DpnnCore(const std::vector<Vec3>& input, int threads, const GridOptions& grid) {
         const std::size_t N = input.size();
         if (N > std::numeric_limits<uint32_t>::max())
             throw std::length_error("dpnn supports at most UINT32_MAX points");
@@ -448,7 +450,7 @@ public:
             tbb::task_arena arena(constraints);
             arena.execute(build);
         }
-        buildStartGrid();
+        buildStartGrid(grid);
     }
 
     std::size_t size() const { return nodes.size(); }
@@ -945,14 +947,31 @@ private:
             [&](uint32_t c) { return rank[c] < nextRank; }) - children.data());
     }
 
-    // G is chosen from the size: about one cell per three points, a multiple
-    // of 8 from 16 to 64 (at most 1 MB of start nodes).  Below 8192 points no
-    // grid is built, as the walks are short anyway.
-    void buildStartGrid() {
+    // By default G is chosen from the size: about one cell per three points,
+    // a multiple of 8 from 16 to 64 (at most 1 MB of start nodes), and below
+    // 8192 points no grid is built, as the walks are short anyway.  The grid
+    // covers the data box scaled by `extent` about its center, or the box
+    // given in the options.
+    void buildStartGrid(const GridOptions& options) {
         const std::size_t N = nodes.size();
-        if (N < 8192) return;
-        const int G = std::clamp(8 * static_cast<int>(std::lround(std::cbrt(double(N) / 3.0) / 8.0)), 16, 64);
-        constexpr double kMargin = 0.5;
+        if (N == 0 || options.resolution < 0) return;
+        if (options.resolution == 0 && N < 8192) return;
+        const int G = options.resolution > 0
+            ? options.resolution
+            : std::clamp(8 * static_cast<int>(std::lround(std::cbrt(double(N) / 3.0) / 8.0)), 16, 64);
+        const bool explicit_box = options.box_min[0] < options.box_max[0] &&
+                                  options.box_min[1] < options.box_max[1] &&
+                                  options.box_min[2] < options.box_max[2];
+        if (explicit_box) {
+            for (int d = 0; d < 3; ++d) {
+                gridLo[d] = options.box_min[d];
+                gridStep[d] = (options.box_max[d] - options.box_min[d]) / G;
+            }
+            gridStarts(G, gridStep, gridStart, &gridSkip);
+            gridRes = G;
+            return;
+        }
+        const double margin = (options.extent - 1) / 2;
         struct Box { double lo[3], hi[3]; };
         const Box empty = {{1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
         const Box box = tbb::parallel_reduce(
@@ -970,8 +989,8 @@ private:
             });
         for (int d = 0; d < 3; ++d) {
             const double span = std::max(box.hi[d] - box.lo[d], 1e-12);
-            gridLo[d] = box.lo[d] - kMargin * span;
-            gridStep[d] = (1 + 2 * kMargin) * span / G;
+            gridLo[d] = box.lo[d] - margin * span;
+            gridStep[d] = (1 + 2 * margin) * span / G;
         }
         gridStarts(G, gridStep, gridStart, &gridSkip);
         gridRes = G;
@@ -1398,17 +1417,22 @@ static_assert(sizeof(Point) == 3 * sizeof(double), "Point must be three packed d
 
 struct NearestNeighbor::Impl {
     DpnnCore core;
-    Impl(const std::vector<Vec3>& pts, int threads) : core(pts, threads) {}
+    Impl(const std::vector<Vec3>& pts, int threads, const GridOptions& grid) : core(pts, threads, grid) {}
 };
 
-NearestNeighbor::NearestNeighbor(const std::vector<Point>& points, int threads)
-    : NearestNeighbor(reinterpret_cast<const double*>(points.data()), points.size(), threads) {}
+NearestNeighbor::NearestNeighbor(const std::vector<Point>& points, int threads, const GridOptions& grid)
+    : NearestNeighbor(reinterpret_cast<const double*>(points.data()), points.size(), threads, grid) {}
 
-NearestNeighbor::NearestNeighbor(const double* xyz, std::size_t num_points, int threads) {
+NearestNeighbor::NearestNeighbor(const double* xyz, std::size_t num_points, int threads,
+                                 const GridOptions& grid) {
+    if (grid.resolution > 1024)
+        throw std::invalid_argument("dpnn: grid resolution above 1024");
+    if (!(grid.extent > 0))
+        throw std::invalid_argument("dpnn: grid extent must be positive");
     std::vector<Vec3> pts;
     pts.reserve(num_points);
     for (std::size_t i = 0; i < num_points; ++i) pts.emplace_back(xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]);
-    impl_ = std::make_unique<Impl>(pts, threads);
+    impl_ = std::make_unique<Impl>(pts, threads, grid);
 }
 
 NearestNeighbor::~NearestNeighbor() = default;

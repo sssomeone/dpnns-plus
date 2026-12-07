@@ -19,6 +19,24 @@ namespace dpnn {
 // A 3D point as {x, y, z}.
 using Point = std::array<double, 3>;
 
+// The start grid of the nearest-neighbor queries.  A query inside the grid
+// starts its walk at the node stored for its cell; a query outside it starts
+// at the root.  Results never depend on these settings, only the speed does.
+struct GridOptions {
+    // Cells per axis.  0 chooses it from the number of points n:
+    // clamp(8 * round(cbrt(n / 3) / 8), 16, 64), and no grid below 8192
+    // points.  A negative value builds no grid.  Building the grid walks
+    // (G + 1)^3 corners and stores 8 bytes per cell.
+    int resolution = 0;
+    // Side of the grid box relative to the bounding box of the points, about
+    // the same center: 2 grows the box by half its side in every direction.
+    // Make it cover the region where the queries lie.
+    double extent = 2.0;
+    // An explicit grid box instead (used when box_min < box_max on every axis).
+    Point box_min = {0, 0, 0};
+    Point box_max = {0, 0, 0};
+};
+
 // Exact nearest-neighbor index over a fixed set of 3D points.  Every query
 // returns indices into the input array.  Duplicate input points are indexed
 // once; a query then returns one of their indices.
@@ -26,10 +44,13 @@ class NearestNeighbor {
 public:
     // Builds the index.  threads = 1 builds serially, threads > 1 uses that
     // many worker threads, threads = 0 chooses the number of workers.
-    explicit NearestNeighbor(const std::vector<Point>& points, int threads = 0);
+    // `grid` sets the start grid of the nearest-neighbor queries.
+    explicit NearestNeighbor(const std::vector<Point>& points, int threads = 0,
+                             const GridOptions& grid = {});
 
     // Same, from a flat array of num_points xyz triples.
-    NearestNeighbor(const double* xyz, std::size_t num_points, int threads = 0);
+    NearestNeighbor(const double* xyz, std::size_t num_points, int threads = 0,
+                    const GridOptions& grid = {});
 
     ~NearestNeighbor();
     NearestNeighbor(NearestNeighbor&&) noexcept;

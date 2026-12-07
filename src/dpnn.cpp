@@ -9,7 +9,9 @@
 //    their order, the points of a level are inserted concurrently.
 //  * A uniform start grid stores, per cell, a node that lies on the walk of
 //    every query in the cell, so that a nearest-neighbor query skips the
-//    beginning of its walk.
+//    beginning of its walk.  It also stores where the scan of that node's
+//    successor list may begin: the successors before it are closer to no
+//    point of the cell.
 //  * Batches of queries are processed in Morton order for cache locality.
 #include "dpnn/dpnn.hpp"
 
@@ -759,6 +761,7 @@ private:
     // starts there instead of at the root; from c on, it takes the same steps.
     // ------------------------------------------------------------------------
     std::vector<uint32_t> gridStart;   // cell -> start node
+    std::vector<uint32_t> gridSkip;    // cell -> first edge of the start node to scan
     int gridRes = 0;                   // cells per axis; 0 = no grid
     double gridLo[3] = {0, 0, 0}, gridStep[3] = {1, 1, 1};
 
@@ -767,17 +770,19 @@ private:
 
     // Greedy walk of (px, py, pz) from `cur`, a node on its walk: move to the
     // first successor (in rank order) that is closer, until none is.
-    uint32_t walkFrom(uint32_t cur, double px, double py, double pz) const {
+    // The scan of the first node begins at edge `first`.
+    uint32_t walkFrom(uint32_t cur, uint32_t first, double px, double py, double pz) const {
         double minDis = sqDist(nodes[cur].x, nodes[cur].y, nodes[cur].z, px, py, pz);
         for (bool moved = true; moved;) {
             moved = false;
             const uint32_t end = nodes[cur].endChild;
-            for (uint32_t i = nodes[cur].firstChild; i < end; ++i) {
+            for (uint32_t i = first; i < end; ++i) {
                 const Node& c = nodes[children[i]];
                 const double d = sqDist(c.x, c.y, c.z, px, py, pz);
                 if (d < minDis) {
                     minDis = d;
                     cur = children[i];
+                    first = nodes[cur].firstChild;
                     moved = true;
                     break;
                 }
@@ -789,7 +794,10 @@ private:
     // Nearest node of a query, from the start node of its grid cell (the
     // root without a grid or outside it).
     uint32_t walk(const Vec3& p) const {
-        return walkFrom(gridStartFor(p.x(), p.y(), p.z()), p.x(), p.y(), p.z());
+        const std::ptrdiff_t cell = gridCell(p.x(), p.y(), p.z());
+        if (cell < 0) return walkFrom(root, nodes[root].firstChild, p.x(), p.y(), p.z());
+        const std::size_t c = static_cast<std::size_t>(cell);
+        return walkFrom(gridStart[c], gridSkip[c], p.x(), p.y(), p.z());
     }
 
     // The same walk, recording the nodes met in `out` (at most kPathSlots;
@@ -824,7 +832,16 @@ private:
     // shallowest of them.  Every fine cell lies in one coarse cell, whose start
     // node its eight corners share, so the deepest node they share comes after
     // the beginning of each of their records.
-    void gridStarts(int G, const double step[3], std::vector<uint32_t>& start) const {
+    //
+    // With `skip`, also the first edge of each start node s to scan.  The
+    // points closer to a successor y than to s form an open half-space, and a
+    // half-space that meets a box contains one of its corners.  A corner's
+    // walk leaves s for the first closer successor in rank order, so the
+    // successors of lower rank than the earliest of these on the eight corner
+    // walks are closer to no point of the cell and need no test.  When all
+    // eight walks end at s, the whole list is skipped.
+    void gridStarts(int G, const double step[3], std::vector<uint32_t>& start,
+                    std::vector<uint32_t>* skip = nullptr) const {
         std::vector<uint32_t> coarse;
         const int Gc = (G % 2 == 0 && G / 2 >= 8) ? G / 2 : 0;
         if (Gc) {
@@ -869,6 +886,7 @@ private:
                 }
             });
         start.assign(std::size_t(G) * G * G, root);
+        if (skip) skip->assign(std::size_t(G) * G * G, 0u);
         tbb::parallel_for(tbb::blocked_range<std::size_t>(0, std::size_t(G) * G * G, 1024),
             [&](const tbb::blocked_range<std::size_t>& r) {
                 for (std::size_t cell = r.begin(); cell != r.end(); ++cell) {
@@ -881,6 +899,7 @@ private:
                         len[b] = lengths[c];
                     }
                     uint32_t best = root;
+                    bool overridden = false;
                     for (uint32_t t = len[0]; t-- > 0;) {    // deepest first
                         const Step s = p[0][t];
                         bool everywhere = true;
@@ -893,11 +912,37 @@ private:
                     }
                     if (Gc) {          // only matters when a record overflowed
                         const uint32_t parent = coarse[coarse_cell(i / 2, j / 2, k / 2)];
-                        if (rank[parent] > rank[best]) best = parent;
+                        if (rank[parent] > rank[best]) { best = parent; overridden = true; }
                     }
                     start[cell] = best;
+                    if (skip) (*skip)[cell] = firstEdgeToScan(best, p, len, overridden);
                 }
             });
+    }
+
+    // First edge of `s` to scan for the cell whose corner walks are `p`, `len`:
+    // the position, in the rank-sorted successor list of s, of the earliest
+    // node that follows s on a corner walk.  The whole list is scanned when
+    // that node is unknown: s did not come from the records, or a record that
+    // overflowed lost the node after s.
+    uint32_t firstEdgeToScan(uint32_t s, const Step* const p[8], const uint32_t len[8],
+                             bool overridden) const {
+        const Node& node = nodes[s];
+        if (overridden) return node.firstChild;
+        const uint32_t sRank = rank[s];
+        uint32_t nextRank = std::numeric_limits<uint32_t>::max();
+        for (int b = 0; b < 8; ++b) {
+            const Step* q = std::lower_bound(p[b], p[b] + len[b], sRank,
+                [](const Step& x, uint32_t value) { return x.rank < value; });
+            if (q == p[b] + len[b] || q->rank != sRank) return node.firstChild;
+            if (q + 1 == p[b] + len[b]) continue;                  // this corner ends at s
+            if (len[b] == kPathSlots && q + 1 == p[b] + (kPathSlots - 1)) return node.firstChild;
+            nextRank = std::min(nextRank, (q + 1)->rank);
+        }
+        const uint32_t* lo = children.data() + node.firstChild;
+        const uint32_t* hi = children.data() + node.endChild;
+        return static_cast<uint32_t>(std::partition_point(lo, hi,
+            [&](uint32_t c) { return rank[c] < nextRank; }) - children.data());
     }
 
     // G is chosen from the size: about one cell per three points, a multiple
@@ -928,7 +973,7 @@ private:
             gridLo[d] = box.lo[d] - kMargin * span;
             gridStep[d] = (1 + 2 * kMargin) * span / G;
         }
-        gridStarts(G, gridStep, gridStart);
+        gridStarts(G, gridStep, gridStart, &gridSkip);
         gridRes = G;
     }
 
@@ -940,11 +985,6 @@ private:
         if (!(fx >= 0 && fy >= 0 && fz >= 0 && fx < gridRes && fy < gridRes && fz < gridRes)) return -1;
         return static_cast<std::ptrdiff_t>(std::size_t(fx) + std::size_t(fy) * gridRes +
                                            std::size_t(fz) * std::size_t(gridRes) * gridRes);
-    }
-
-    uint32_t gridStartFor(double px, double py, double pz) const {
-        const std::ptrdiff_t cell = gridCell(px, py, pz);
-        return cell < 0 ? root : gridStart[static_cast<std::size_t>(cell)];
     }
 
     // ------------------------------------------------------------------------

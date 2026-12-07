@@ -15,7 +15,10 @@ Compared with DP-NNS it adds:
 
 - **Grid-accelerated queries**: a uniform grid stores, per cell, a point on
   the search path of every query in the cell, so a nearest-neighbor query
-  skips the beginning of its path. Results are unchanged.
+  skips the beginning of its path. Each cell also stores where the scan of
+  that point's successor list may begin: the successors before it are closer
+  to no point of the cell, which follows from the corners of the cell.
+  Results are unchanged.
 - **Parallel construction**: the points are inserted level by level of a
   BRIO order, with the points of each level inserted concurrently, which
   keeps the logarithmic expected query cost.

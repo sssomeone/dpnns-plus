@@ -24,8 +24,8 @@ using Point = std::array<double, 3>;
 // at the root.  Results never depend on these settings, only the speed does.
 struct GridOptions {
     // Cells per axis.  0 chooses it from the number of points n:
-    // clamp(8 * round(cbrt(8 n) / 8), 16, 64), that is 64 from about 25K
-    // points on, and no grid below 8192 points.  A negative value builds no grid.  Building the grid walks
+    // clamp(8 * round(cbrt(8 n) / 8), 16, 128), that is 64 near 25K points
+    // and 128 from about 240K points on, and no grid below 8192 points.  A negative value builds no grid.  Building the grid walks
     // (G + 1)^3 corners and stores 8 bytes per cell.
     int resolution = 0;
     // Side of the grid box relative to the bounding box of the points, about

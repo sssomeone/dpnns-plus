@@ -948,9 +948,10 @@ private:
     }
 
     // By default G is chosen from the size: about eight cells per point, a
-    // multiple of 8 from 16 to 64 (at most 2 MB with the scan positions), so
-    // models of 25K points and more get G = 64.  Finer grids barely shorten
-    // the queries further while the corner walks of the build grow as G^3.
+    // multiple of 8 from 16 to 128 (at most 17 MB with the scan positions):
+    // G = 64 near 25K points, 128 from about 240K points on.  Beyond 128 the
+    // queries gain a few percent while the corner walks of the build grow as
+    // G^3.
     // Below 8192 points no grid is built, as the walks are short anyway.  The grid
     // covers the data box scaled by `extent` about its center, or the box
     // given in the options.
@@ -960,7 +961,7 @@ private:
         if (options.resolution == 0 && N < 8192) return;
         const int G = options.resolution > 0
             ? options.resolution
-            : std::clamp(8 * static_cast<int>(std::lround(std::cbrt(8.0 * double(N)) / 8.0)), 16, 64);
+            : std::clamp(8 * static_cast<int>(std::lround(std::cbrt(8.0 * double(N)) / 8.0)), 16, 128);
         const bool explicit_box = options.box_min[0] < options.box_max[0] &&
                                   options.box_min[1] < options.box_max[1] &&
                                   options.box_min[2] < options.box_max[2];

@@ -462,6 +462,10 @@ public:
     // Batch of Q queries (xyz triples); result[i] answers query i.
     void nearestBatch(const double* xyz, std::size_t Q, bool parallel, uint32_t* result) const {
         if (Q == 0) return;
+        if (Q >= 8192 && Q <= kNoNode && !gridSkip.empty() && gridStart.size() <= kNoNode) {
+            gridBatch(xyz, Q, parallel, result);
+            return;
+        }
         thread_local std::vector<uint32_t> order_tls;   // the calling thread's, see queryOrder
         queryOrder(xyz, Q, parallel, order_tls);
         const std::vector<uint32_t>& order = order_tls;
@@ -562,6 +566,10 @@ public:
     void knnBatch(const double* xyz, std::size_t Q, std::size_t k, bool parallel,
                   uint32_t* result) const {
         if (Q == 0 || k == 0) return;
+        if (k == 1) {
+            nearestBatch(xyz, Q, parallel, result);
+            return;
+        }
         thread_local std::vector<uint32_t> order_tls;
         queryOrder(xyz, Q, parallel, order_tls);
         const std::vector<uint32_t>& order = order_tls;
@@ -615,6 +623,86 @@ private:
             [&](const tbb::blocked_range<std::size_t>& r) {
                 for (std::size_t position = r.begin(); position != r.end(); ++position) fn(position);
             }, tbb::simple_partitioner());
+    }
+
+    // Cache the exact start cell while computing a coarse Morton order. One
+    // stable counting pass groups nearby walks. Only the visit order loses
+    // precision: each query still starts at its own full-resolution grid entry.
+    static constexpr uint32_t kNoNode = std::numeric_limits<uint32_t>::max();
+
+    void gridBatch(const double* xyz, std::size_t count, bool parallel, uint32_t* result) const {
+        constexpr std::size_t buckets = 4096;
+        // Offset successive histograms by one cache line to avoid mapping
+        // the same bucket in every block to the same L1 cache set.
+        constexpr std::size_t stride = buckets + 16;
+        struct Key { uint32_t cell, bucket; };
+        struct Visit { uint32_t cell, query; };
+        // Bind the caller's scratch explicitly so TBB workers share it.
+        thread_local std::vector<Key> keyBuffer;
+        thread_local std::vector<Visit> visitBuffer;
+        thread_local std::vector<uint32_t> histogram;
+        const std::size_t blocks = parallel ? std::min<std::size_t>(
+            tbb::this_task_arena::max_concurrency(), count / 8192) : 1;
+        const std::size_t blockSize = (count + blocks - 1) / blocks;
+        keyBuffer.resize(count);
+        visitBuffer.resize(count);
+        histogram.assign(blocks * stride, 0);
+        Key* keys = keyBuffer.data();
+        Visit* order = visitBuffer.data();
+        uint32_t* offsets = histogram.data();
+        auto forBlocks = [&](auto body) {
+            if (blocks == 1) body(0);
+            else tbb::parallel_for(std::size_t(0), blocks, body, tbb::static_partitioner());
+        };
+        forBlocks([&](std::size_t b) {
+            uint32_t* h = offsets + b * stride;
+            const std::size_t end = std::min(count, (b + 1) * blockSize);
+            for (std::size_t i = b * blockSize; i < end; ++i) {
+                const double* q = xyz + 3 * i;
+                uint32_t bucket = 0;
+                const auto cell = gridCell(q[0], q[1], q[2], &bucket);
+                keys[i] = {static_cast<uint32_t>(cell), bucket};  // -1 becomes kNoNode
+                ++h[bucket];
+            }
+        });
+        // Exclusive prefix in (bucket, block) order gives disjoint output
+        // intervals even when several blocks hit the same bucket.
+        uint32_t pos = 0;
+        for (std::size_t d = 0; d < buckets; ++d) {
+            for (std::size_t b = 0; b < blocks; ++b) {
+                uint32_t& n = offsets[b * stride + d];
+                const uint32_t size = n;
+                n = pos;
+                pos += size;
+            }
+        }
+        forBlocks([&](std::size_t b) {
+            uint32_t* h = offsets + b * stride;
+            const std::size_t end = std::min(count, (b + 1) * blockSize);
+            for (std::size_t i = b * blockSize; i < end; ++i)
+                order[h[keys[i].bucket]++] = {keys[i].cell, static_cast<uint32_t>(i)};
+        });
+        auto walk = [&](const tbb::blocked_range<std::size_t>& r) {
+            // Issue independent grid reads together before the dependent walks.
+            constexpr std::size_t tile = 64;
+            uint32_t starts[tile], edges[tile];
+            for (std::size_t b = r.begin(); b < r.end(); b += tile) {
+                const std::size_t n = std::min(tile, r.end() - b);
+                for (std::size_t j = 0; j < n; ++j) {
+                    const uint32_t cell = order[b + j].cell;
+                    starts[j] = cell == kNoNode ? root : gridStart[cell];
+                    edges[j] = cell == kNoNode ? nodes[root].firstChild : gridSkip[cell];
+                }
+                for (std::size_t j = 0; j < n; ++j) {
+                    const uint32_t qi = order[b + j].query;
+                    const double* q = xyz + 3 * std::size_t(qi);
+                    result[qi] = ids[walkFrom(starts[j], edges[j], q[0], q[1], q[2])];
+                }
+            }
+        };
+        if (!parallel) walk(tbb::blocked_range<std::size_t>(0, count));
+        else tbb::parallel_for(tbb::blocked_range<std::size_t>(0, count, 256), walk,
+                               tbb::simple_partitioner());
     }
 
     // ------------------------------------------------------------------------
@@ -1010,10 +1098,21 @@ private:
     }
 
     // Cell of a point, or -1 outside the grid.
-    std::ptrdiff_t gridCell(double px, double py, double pz) const {
+    inline std::ptrdiff_t gridCell(double px, double py, double pz, uint32_t* bucket = nullptr) const {
         if (gridRes == 0) return -1;
         const double fx = (px - gridLo[0]) / gridStep[0], fy = (py - gridLo[1]) / gridStep[1],
                      fz = (pz - gridLo[2]) / gridStep[2];
+        if (bucket) {
+            // Spread each four-bit coordinate into every third bit.
+            static constexpr uint16_t spread[] = {
+                0, 1, 8, 9, 64, 65, 72, 73, 512, 513, 520, 521, 576, 577, 584, 585
+            };
+            const double scale = 16.0 / gridRes;
+            auto digit = [&](double t) {
+                return spread[static_cast<unsigned>(std::min(15.0, std::max(0.0, t * scale)))];
+            };
+            *bucket = digit(fx) | (digit(fy) << 1) | (digit(fz) << 2);
+        }
         if (!(fx >= 0 && fy >= 0 && fz >= 0 && fx < gridRes && fy < gridRes && fz < gridRes)) return -1;
         return static_cast<std::ptrdiff_t>(std::size_t(fx) + std::size_t(fy) * gridRes +
                                            std::size_t(fz) * std::size_t(gridRes) * gridRes);

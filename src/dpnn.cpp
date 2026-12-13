@@ -216,9 +216,7 @@ class ParallelSpatialSort {
 public:
     using It = std::vector<Point_with_info>::iterator;
 
-    void operator()(std::vector<Point_with_info>& pts) const {
-        const std::size_t n = pts.size();
-        if (n < 2) return;
+    static std::vector<uint32_t> permutation(std::size_t n) {
         // CGAL::cpp98::random_shuffle(begin, end, rng): swap i with rng(i + 1).
         std::vector<uint32_t> perm(n);
         for (std::size_t i = 0; i < n; ++i) perm[i] = static_cast<uint32_t>(i);
@@ -228,6 +226,13 @@ public:
             for (std::ptrdiff_t i = 1; i < static_cast<std::ptrdiff_t>(n); ++i)
                 std::swap(perm[static_cast<std::size_t>(i)], perm[static_cast<std::size_t>(rng(i + 1))]);
         }
+        return perm;
+    }
+
+    void operator()(std::vector<Point_with_info>& pts, std::vector<uint32_t> perm = {}) const {
+        const std::size_t n = pts.size();
+        if (n < 2) return;
+        if (perm.size() != n) perm = permutation(n);
         std::vector<Point_with_info> shuffled(n);
         tbb::parallel_for(tbb::blocked_range<std::size_t>(0, n, 16384),
             [&](const tbb::blocked_range<std::size_t>& r) {
@@ -378,6 +383,7 @@ public:
         tbb::global_control gc(tbb::global_control::max_allowed_parallelism,
                                static_cast<std::size_t>(std::max(1, nthreads)));
 
+        std::jthread dt_reaper;
         auto build = [&] {
             std::vector<Point_with_info> pts(N);
             std::vector<uint64_t> fingerprints(N);
@@ -401,8 +407,16 @@ public:
                 throw std::invalid_argument("dpnn input coordinates must be finite");
 
             // Duplicates: keep the occurrence with the smallest index.
+            // The deterministic shuffle depends only on the point count.
+            // Generate it while sorting fingerprints. If deduplication changes
+            // the count the spatial sort will regenerate the correct permutation.
+            std::vector<uint32_t> perm;
             if (serial) std::sort(fingerprints.begin(), fingerprints.end());
-            else        tbb::parallel_sort(fingerprints.begin(), fingerprints.end());
+            else if (N >= 8192) {
+                tbb::parallel_invoke(
+                    [&] { perm = ParallelSpatialSort::permutation(N); },
+                    [&] { tbb::parallel_sort(fingerprints.begin(), fingerprints.end()); });
+            } else tbb::parallel_sort(fingerprints.begin(), fingerprints.end());
             const bool maybe_duplicates =
                 std::adjacent_find(fingerprints.begin(), fingerprints.end()) != fingerprints.end();
             std::vector<uint64_t>().swap(fingerprints);
@@ -424,7 +438,7 @@ public:
 
             // Insertion order sigma: BRIO levels, Hilbert order inside each.
             if (serial) CGAL::spatial_sort(pts.begin(), pts.end(), Sort_traits_3());
-            else        ParallelSpatialSort()(pts);
+            else        ParallelSpatialSort()(pts, std::move(perm));
 
             const std::size_t n = pts.size();
             std::vector<Vec3> sortedPts(n);
@@ -438,7 +452,7 @@ public:
                 });
             std::vector<Point_with_info>().swap(pts);
             if (serial) buildSerial(sortedPts, std::move(sortedIds));
-            else        buildParallel(sortedPts, std::move(sortedIds), nthreads);
+            else        buildParallel(sortedPts, std::move(sortedIds), nthreads, dt_reaper);
         };
 
         if (serial) {
@@ -451,6 +465,7 @@ public:
             arena.execute(build);
         }
         buildStartGrid(grid);
+        if (dt_reaper.joinable()) dt_reaper.join();
     }
 
     std::size_t size() const { return nodes.size(); }
@@ -462,7 +477,9 @@ public:
     // Batch of Q queries (xyz triples); result[i] answers query i.
     void nearestBatch(const double* xyz, std::size_t Q, bool parallel, uint32_t* result) const {
         if (Q == 0) return;
-        if (Q >= 8192 && Q <= kNoNode && !gridSkip.empty() && gridStart.size() <= kNoNode) {
+        if (Q >= 8192 && Q <= kNoNode &&
+            ((!gridSkip.empty() && gridStart.size() <= kNoNode) ||
+             (!gridPairs.empty() && gridPairs.size() <= kNoNode))) {
             gridBatch(xyz, Q, parallel, result);
             return;
         }
@@ -683,6 +700,31 @@ private:
                 order[h[keys[i].bucket]++] = {keys[i].cell, static_cast<uint32_t>(i)};
         });
         auto walk = [&](const tbb::blocked_range<std::size_t>& r) {
+            if (!gridPairs.empty()) {
+                // Gather cells, resolve both candidate starts, then descend.
+                // Separate passes keep the two initial node loads independent
+                // across queries even when the successor walks are very short.
+                constexpr std::size_t tile = 64;
+                GridPair pairs[tile];
+                WalkStart states[tile];
+                for (std::size_t b = r.begin(); b < r.end(); b += tile) {
+                    const std::size_t n = std::min(tile, r.end() - b);
+                    for (std::size_t j = 0; j < n; ++j) {
+                        const uint32_t cell = order[b + j].cell;
+                        pairs[j] = cell == kNoNode ? GridPair{root, root} : gridPairs[cell];
+                    }
+                    for (std::size_t j = 0; j < n; ++j) {
+                        const double* q = xyz + 3 * std::size_t(order[b + j].query);
+                        states[j] = chooseStart(pairs[j], Vec3(q[0], q[1], q[2]));
+                    }
+                    for (std::size_t j = 0; j < n; ++j) {
+                        const uint32_t qi = order[b + j].query;
+                        const double* q = xyz + 3 * std::size_t(qi);
+                        result[qi] = ids[finishWalk(states[j], Vec3(q[0], q[1], q[2]))];
+                    }
+                }
+                return;
+            }
             // Issue independent grid reads together before the dependent walks.
             constexpr std::size_t tile = 64;
             uint32_t starts[tile], edges[tile];
@@ -855,7 +897,6 @@ private:
     int gridRes = 0;                   // cells per axis; 0 = no grid
     double gridLo[3] = {0, 0, 0}, gridStep[3] = {1, 1, 1};
 
-    struct Step { uint32_t rank, node; };
     static constexpr uint32_t kPathSlots = 16;
 
     // Greedy walk of (px, py, pz) from `cur`, a node on its walk: move to the
@@ -887,62 +928,78 @@ private:
         const std::ptrdiff_t cell = gridCell(p.x(), p.y(), p.z());
         if (cell < 0) return walkFrom(root, nodes[root].firstChild, p.x(), p.y(), p.z());
         const std::size_t c = static_cast<std::size_t>(cell);
+        if (!gridPairs.empty()) return finishWalk(chooseStart(gridPairs[c], p), p);
         return walkFrom(gridStart[c], gridSkip[c], p.x(), p.y(), p.z());
     }
 
-    // The same walk, recording the nodes met in `out` (at most kPathSlots;
-    // past that the last slot keeps the deepest node, which keeps the record
-    // sorted by rank).  Returns the count.
-    // The scan of `cur` begins at edge `first`.
-    uint32_t walkRecord(double px, double py, double pz, uint32_t cur, uint32_t first, Step* out) const {
-        double minDis = sqDist(nodes[cur].x, nodes[cur].y, nodes[cur].z, px, py, pz);
-        uint32_t count = 0;
-        out[count++] = {rank[cur], cur};
-        for (bool moved = true; moved;) {
-            moved = false;
-            const uint32_t end = nodes[cur].endChild;
-            for (uint32_t i = first; i < end; ++i) {
-                const uint32_t c = children[i];
-                const double d = sqDist(nodes[c].x, nodes[c].y, nodes[c].z, px, py, pz);
-                if (d < minDis) {
-                    minDis = d;
-                    cur = c;
-                    moved = true;
-                    out[count < kPathSlots ? count++ : kPathSlots - 1] = {rank[c], c};
-                    first = nodes[c].firstChild;
-                    break;
-                }
+    // The outgoing edge is already known during the walk. Keeping it in the
+    // temporary record avoids searching the same paths and CSR list again.
+    struct GridStep { uint32_t rank, node, edge; };
+    struct GridPath {
+        GridStep steps[kPathSlots];
+        unsigned size;
+    };
+
+    void recordGridPath(double x, double y, double z, uint32_t v, uint32_t first,
+                        GridPath& path) const {
+        double best = sqDist(nodes[v].x, nodes[v].y, nodes[v].z, x, y, z);
+        unsigned slot = 0;
+        for (;;) {
+            const Node& node = nodes[v];
+            uint32_t edge = first;
+            for (; edge < node.endChild; ++edge) {
+                const Node& c = nodes[children[edge]];
+                const double d = sqDist(c.x, c.y, c.z, x, y, z);
+                if (d < best) { best = d; break; }
             }
+            // As in the original truncated records, the last slot is always
+            // the deepest node. Do not infer a skip across a possible gap.
+            const bool gap = slot == kPathSlots - 2 && edge != node.endChild;
+            path.steps[slot] = {rank[v], v, gap ? node.firstChild : edge};
+            if (edge == node.endChild) break;
+            v = children[edge];
+            first = nodes[v].firstChild;
+            if (slot < kPathSlots - 1) ++slot;
         }
-        return count;
+        path.size = slot + 1;
+    }
+
+    // Search the eight sorted paths from deepest to shallowest. A match
+    // supplies both the common node and its minimum outgoing edge in one pass.
+    std::pair<uint32_t, uint32_t> commonStart(const GridPath* const p[8],
+                                              uint32_t parent) const {
+        const uint32_t floor = rank[parent];
+        for (unsigned t = p[0]->size; t-- > 0;) {
+            const GridStep s = p[0]->steps[t];
+            if (s.rank < floor) break;
+            uint32_t edge = s.edge;
+            unsigned b = 1;
+            for (; b < 8; ++b) {
+                const GridStep* q = p[b]->steps + p[b]->size - 1;
+                while (q > p[b]->steps && q->rank > s.rank) --q;
+                if (q->rank != s.rank) break;
+                edge = std::min(edge, q->edge);
+            }
+            if (b == 8) return {s.node, edge};
+        }
+        return {parent, nodes[parent].firstChild};
     }
 
     // Start nodes of a G^3 grid over gridLo + [0, G) * step: per cell, the
     // deepest node on the walks of all eight corners.  With G even, the G/2
     // grid is computed first.  A corner lies in up to eight coarse cells, and
     // the start nodes of all of them are on its walk; the walk begins at the
-    // shallowest of them, and its scan there begins at the first edge to scan
-    // of that coarse cell (below), which holds for every point of the cell.
-    // Every fine cell lies in one coarse cell, whose start node its eight
-    // corners share, so the deepest node they share comes after the beginning
-    // of each of their records.
-    //
-    // With `skip`, also the first edge of each start node s to scan.  The
-    // points closer to a successor y than to s form an open half-space, and a
-    // half-space that meets a box contains one of its corners.  A corner's
-    // walk leaves s for the first closer successor in rank order, so the
-    // successors of lower rank than the earliest of these on the eight corner
-    // walks are closer to no point of the cell and need no test.  When all
-    // eight walks end at s, the whole list is skipped.
+    // shallowest of them.  Every fine cell lies in one of these coarse cells,
+    // whose start node its eight corners share, so the deepest node they
+    // share comes after the beginning of each of their records.
     void gridStarts(int G, const double step[3], std::vector<uint32_t>& start,
-                    std::vector<uint32_t>* skip = nullptr) const {
+                    std::vector<uint32_t>* skip, bool paired = false) {
         std::vector<uint32_t> coarse, coarseSkip;
         const int Gc = (G % 2 == 0 && G / 2 >= 8) ? G / 2 : 0;
         if (Gc) {
             const double coarseStep[3] = {2 * step[0], 2 * step[1], 2 * step[2]};
             gridStarts(Gc, coarseStep, coarse, &coarseSkip);
         }
-        const std::size_t C = std::size_t(G) + 1;
         auto coarse_cell = [&](std::size_t i, std::size_t j, std::size_t k) {
             const std::size_t c = std::size_t(Gc) - 1;
             return std::min(i, c) + std::min(j, c) * Gc + std::min(k, c) * std::size_t(Gc) * Gc;
@@ -969,80 +1026,147 @@ private:
                     }
             return std::pair<uint32_t, uint32_t>(best, edge);
         };
-        // Uninitialized: the walks write what the cells read.
-        std::unique_ptr<Step[]> path_store(new Step[C * C * C * kPathSlots]);
-        std::unique_ptr<uint8_t[]> length_store(new uint8_t[C * C * C]);
-        Step* const paths = path_store.get();
-        uint8_t* const lengths = length_store.get();
-        tbb::parallel_for(tbb::blocked_range<std::size_t>(0, C * C * C, 512),
+        const std::size_t n = G, cells = n * n * n;
+        if (paired) gridPairs.resize(cells);
+        else {
+            start.resize(cells);
+            if (skip) skip->resize(cells);
+        }
+        double radius[3] = {};
+        if (paired) {
+            for (int d = 0; d < 3; ++d)
+                radius[d] = 0.5 * step[d] + 32 * std::numeric_limits<double>::epsilon() *
+                            (std::abs(gridLo[d]) + G * step[d]);
+        }
+        // A worker streams its tile along z. Only the two faces bounding
+        // the current layer are live. Adjacent tiles recompute shared corners.
+        // Keep enough independent tiles even on the coarse levels.
+        const std::size_t width = n >= 96 ? 12 : (n >= 48 ? 8 : 4);
+        const std::size_t tiles = (n + width - 1) / width;
+        const std::size_t pitch = width + 1, area = pitch * pitch;
+        tbb::enumerable_thread_specific<std::unique_ptr<GridPath[]>> buffers;
+        tbb::parallel_for(tbb::blocked_range<std::size_t>(0, tiles * tiles * tiles, 1),
             [&](const tbb::blocked_range<std::size_t>& r) {
-                for (std::size_t c = r.begin(); c != r.end(); ++c) {
-                    const std::size_t i = c % C, j = (c / C) % C, k = c / (C * C);
-                    const auto from = Gc ? corner_start(i, j, k)
-                                         : std::pair<uint32_t, uint32_t>(root, nodes[root].firstChild);
-                    lengths[c] = static_cast<uint8_t>(walkRecord(
-                        gridLo[0] + step[0] * double(i), gridLo[1] + step[1] * double(j),
-                        gridLo[2] + step[2] * double(k), from.first, from.second, paths + c * kPathSlots));
-                }
-            });
-        start.assign(std::size_t(G) * G * G, root);
-        if (skip) skip->assign(std::size_t(G) * G * G, 0u);
-        tbb::parallel_for(tbb::blocked_range<std::size_t>(0, std::size_t(G) * G * G, 1024),
-            [&](const tbb::blocked_range<std::size_t>& r) {
-                for (std::size_t cell = r.begin(); cell != r.end(); ++cell) {
-                    const std::size_t i = cell % G, j = (cell / G) % G, k = cell / (std::size_t(G) * G);
-                    const Step* p[8];
-                    uint32_t len[8];
-                    for (int b = 0; b < 8; ++b) {
-                        const std::size_t c = (i + (b & 1)) + (j + ((b >> 1) & 1)) * C + (k + (b >> 2)) * C * C;
-                        p[b] = paths + c * kPathSlots;
-                        len[b] = lengths[c];
-                    }
-                    uint32_t best = root;
-                    bool overridden = false;
-                    for (uint32_t t = len[0]; t-- > 0;) {    // deepest first
-                        const Step s = p[0][t];
-                        bool everywhere = true;
-                        for (int b = 1; b < 8 && everywhere; ++b) {
-                            const Step* q = std::lower_bound(p[b], p[b] + len[b], s.rank,
-                                [](const Step& x, uint32_t value) { return x.rank < value; });
-                            everywhere = q != p[b] + len[b] && q->rank == s.rank;
+                auto& buffer = buffers.local();
+                if (!buffer) buffer.reset(new GridPath[2 * area]);
+                for (std::size_t tile = r.begin(); tile < r.end(); ++tile) {
+                    const std::size_t x0 = tile % tiles * width, y0 = tile / tiles % tiles * width;
+                    const std::size_t z0 = tile / (tiles * tiles) * width;
+                    const std::size_t z1 = std::min(n, z0 + width);
+                    const std::size_t nx = std::min(n - x0, width), ny = std::min(n - y0, width);
+                    GridPath* prev = buffer.get();
+                    GridPath* curr = prev + area;
+                    for (std::size_t k = z0; k <= z1; ++k) {
+                        for (std::size_t y = 0; y <= ny; ++y) {
+                            for (std::size_t x = 0; x <= nx; ++x) {
+                                const auto from = Gc ? corner_start(x0 + x, y0 + y, k)
+                                    : std::pair<uint32_t, uint32_t>(root, nodes[root].firstChild);
+                                GridPath& path = curr[y * pitch + x];
+                                recordGridPath(gridLo[0] + step[0] * double(x0 + x),
+                                               gridLo[1] + step[1] * double(y0 + y),
+                                               gridLo[2] + step[2] * double(k),
+                                               from.first, from.second, path);
+                            }
                         }
-                        if (everywhere) { best = s.node; break; }
+                        if (k > z0) {
+                            for (std::size_t y = 0; y < ny; ++y) {
+                                for (std::size_t x = 0; x < nx; ++x) {
+                                    const std::size_t i = x0 + x, j = y0 + y;
+                                    const GridPath* a = prev + y * pitch + x;
+                                    const GridPath* b = curr + y * pitch + x;
+                                    const GridPath* paths[8] = {
+                                        a, a + 1, a + pitch, a + pitch + 1, b, b + 1, b + pitch, b + pitch + 1
+                                    };
+                                    const auto parent = Gc ? coarse[coarse_cell(i / 2, j / 2, (k - 1) / 2)] : root;
+                                    const auto [v, edge] = commonStart(paths, parent);
+                                    const std::size_t cell = ((k - 1) * n + j) * n + i;
+                                    if (paired) gridPairs[cell] = makeGridPair(v, edge, i, j, k - 1, radius);
+                                    else {
+                                        start[cell] = v;
+                                        if (skip) (*skip)[cell] = edge;
+                                    }
+                                }
+                            }
+                        }
+                        std::swap(prev, curr);
                     }
-                    if (Gc) {          // only matters when a record overflowed
-                        const uint32_t parent = coarse[coarse_cell(i / 2, j / 2, k / 2)];
-                        if (rank[parent] > rank[best]) { best = parent; overridden = true; }
-                    }
-                    start[cell] = best;
-                    if (skip) (*skip)[cell] = firstEdgeToScan(best, p, len, overridden);
                 }
-            });
+            }, tbb::simple_partitioner());
     }
 
-    // First edge of `s` to scan for the cell whose corner walks are `p`, `len`:
-    // the position, in the rank-sorted successor list of s, of the earliest
-    // node that follows s on a corner walk.  The whole list is scanned when
-    // that node is unknown: s did not come from the records, or a record that
-    // overflowed lost the node after s.
-    uint32_t firstEdgeToScan(uint32_t s, const Step* const p[8], const uint32_t len[8],
-                             bool overridden) const {
-        const Node& node = nodes[s];
-        if (overridden) return node.firstChild;
-        const uint32_t sRank = rank[s];
-        uint32_t nextRank = std::numeric_limits<uint32_t>::max();
-        for (int b = 0; b < 8; ++b) {
-            const Step* q = std::lower_bound(p[b], p[b] + len[b], sRank,
-                [](const Step& x, uint32_t value) { return x.rank < value; });
-            if (q == p[b] + len[b] || q->rank != sRank) return node.firstChild;
-            if (q + 1 == p[b] + len[b]) continue;                  // this corner ends at s
-            if (len[b] == kPathSlots && q + 1 == p[b] + (kPathSlots - 1)) return node.firstChild;
-            nextRank = std::min(nextRank, (q + 1)->rank);
+    // Optionally store two (node, relative edge) words. The first describes
+    // the start, the second its first unskipped successor. Terminal cells
+    // repeat the start in the second word.
+    struct GridPair { uint32_t a, b; };
+    std::vector<GridPair> gridPairs;
+    static constexpr unsigned pairBits = 22;
+    static constexpr uint32_t pairMask = (1u << pairBits) - 1;
+
+    GridPair makeGridPair(uint32_t s, uint32_t first, std::size_t i, std::size_t j,
+                          std::size_t k, const double radius[3]) const {
+        auto encode = [&](uint32_t v, uint32_t edge) {
+            // A saturated skip only reinstates earlier comparisons.
+            const uint32_t skip = std::min(kNoNode >> pairBits, edge - nodes[v].firstChild);
+            return v | (skip << pairBits);
+        };
+        const Node& a = nodes[s];
+        if (first == a.endChild) {
+            const auto word = encode(s, first);
+            return {word, word};
         }
-        const uint32_t* lo = children.data() + node.firstChild;
-        const uint32_t* hi = children.data() + node.endChild;
-        return static_cast<uint32_t>(std::partition_point(lo, hi,
-            [&](uint32_t c) { return rank[c] < nextRank; }) - children.data());
+        const uint32_t t = children[first];
+        const Node& b = nodes[t];
+        const double x = gridLo[0] + (double(i) + .5) * gridStep[0];
+        const double y = gridLo[1] + (double(j) + .5) * gridStep[1];
+        const double z = gridLo[2] + (double(k) + .5) * gridStep[2];
+        // After the first comparison a successor c must beat BOTH
+        // s and t to improve the minimum. For either n, d(n)^2 -
+        // d(c)^2 is affine, maximal at the corner facing c - n.
+        // Keep ambiguous comparisons, including non-finite bounds.
+        auto possible = [&](const Node& n, const Node& c) {
+            const double px = x + std::copysign(radius[0], c.x - n.x);
+            const double py = y + std::copysign(radius[1], c.y - n.y);
+            const double pz = z + std::copysign(radius[2], c.z - n.z);
+            const double dc = sqDist(c.x, c.y, c.z, px, py, pz);
+            const double dn = sqDist(n.x, n.y, n.z, px, py, pz);
+            return !(dc > dn + 1e-12 * (dc + dn + 1.0));
+        };
+        auto scan = [&](const Node& n, const Node& other, uint32_t edge) {
+            for (; edge < n.endChild; ++edge) {
+                const Node& c = nodes[children[edge]];
+                if (possible(n, c) && possible(other, c)) break;
+            }
+            return edge;
+        };
+        return {encode(s, scan(a, b, first + 1)),
+                encode(t, scan(b, a, b.firstChild))};
+    }
+
+    struct WalkStart {
+        uint32_t node, edge, end;
+        double distance;
+    };
+
+    WalkStart chooseStart(GridPair pair, const Vec3& p) const {
+        const uint32_t s = pair.a & pairMask, t = pair.b & pairMask;
+        const Node& a = nodes[s];
+        const Node& b = nodes[t];
+        const double da = sqDist(a.x, a.y, a.z, p.x(), p.y(), p.z());
+        const double db = sqDist(b.x, b.y, b.z, p.x(), p.y(), p.z());
+        const uint32_t ea = a.firstChild + (pair.a >> pairBits);
+        const uint32_t eb = b.firstChild + (pair.b >> pairBits);
+        return {db < da ? t : s, db < da ? eb : ea, db < da ? b.endChild : a.endChild,
+                db < da ? db : da};
+    }
+
+    uint32_t finishWalk(WalkStart w, const Vec3& p) const {
+        while (w.edge < w.end) {
+            const uint32_t child = children[w.edge++];
+            const Node& c = nodes[child];
+            const double dc = sqDist(c.x, c.y, c.z, p.x(), p.y(), p.z());
+            if (dc < w.distance) w = {child, c.firstChild, c.endChild, dc};
+        }
+        return w.node;
     }
 
     // By default G is chosen from the size: about eight cells per point, a
@@ -1060,6 +1184,7 @@ private:
         const int G = options.resolution > 0
             ? options.resolution
             : std::clamp(8 * static_cast<int>(std::lround(std::cbrt(8.0 * double(N)) / 8.0)), 16, 128);
+        const bool paired = options.two_candidates && N <= pairMask + 1u;
         const bool explicit_box = options.box_min[0] < options.box_max[0] &&
                                   options.box_min[1] < options.box_max[1] &&
                                   options.box_min[2] < options.box_max[2];
@@ -1068,8 +1193,8 @@ private:
                 gridLo[d] = options.box_min[d];
                 gridStep[d] = (options.box_max[d] - options.box_min[d]) / G;
             }
-            gridStarts(G, gridStep, gridStart, &gridSkip);
             gridRes = G;
+            gridStarts(G, gridStep, gridStart, &gridSkip, paired);
             return;
         }
         const double margin = (options.extent - 1) / 2;
@@ -1093,8 +1218,8 @@ private:
             gridLo[d] = box.lo[d] - margin * span;
             gridStep[d] = (1 + 2 * margin) * span / G;
         }
-        gridStarts(G, gridStep, gridStart, &gridSkip);
         gridRes = G;
+        gridStarts(G, gridStep, gridStart, &gridSkip, paired);
     }
 
     // Cell of a point, or -1 outside the grid.
@@ -1212,7 +1337,8 @@ private:
     // follow pi (a neighbor present at an insertion always committed earlier),
     // and every successor list is sorted by pi.  Keeping the levels preserves
     // the logarithmic expected query cost of the serial order.
-    void buildParallel(const std::vector<Vec3>& pts, std::vector<int>&& sortedIds, int nthreads) {
+    void buildParallel(const std::vector<Vec3>& pts, std::vector<int>&& sortedIds, int nthreads,
+                       std::jthread& dt_reaper) {
         const std::size_t N = pts.size();
         ids = std::move(sortedIds);
         if (N == 0) return;
@@ -1247,7 +1373,8 @@ private:
         while (lock_bits < 26 && (std::size_t(1) << lock_bits) < 4 * N) ++lock_bits;
         VertexLocks locks(CGAL::Bbox_3(xmin-pad, ymin-pad, zmin-pad, xmax+pad, ymax+pad, zmax+pad),
                           lock_bits);
-        Delaunay dt;
+        auto triangulation = std::make_unique<Delaunay>();
+        Delaunay& dt = *triangulation;
         dt.set_lock_data_structure(&locks);
 
         std::atomic<uint32_t> piCounter{0};
@@ -1436,9 +1563,9 @@ private:
         if (order_violations.load(std::memory_order_relaxed) != 0)
             throw std::logic_error("parallel Delaunay commit order invariant violated");
 
-        // The triangulation is no longer needed; free it concurrently with the
-        // assembly of the successor lists below.
-        std::jthread dt_reaper([&dt] { dt.clear(); });
+        // Release the detached triangulation while assembling the DAG and
+        // start grid. The constructor joins the cleanup thread before return.
+        dt_reaper = std::jthread([owner = std::move(triangulation)]() mutable { owner.reset(); });
 
         // Successor lists by counting sort on the parent: count out-degrees,
         // prefix sum in sigma order, scatter, then sort each short list by pi.

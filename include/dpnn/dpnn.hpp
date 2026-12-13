@@ -35,6 +35,9 @@ struct GridOptions {
     // An explicit grid box instead (used when box_min < box_max on every axis).
     Point box_min = {0, 0, 0};
     Point box_max = {0, 0, 0};
+    // Precompute both branches of the first comparison, still at 8 bytes
+    // per cell. Above 2^22 points the ordinary grid is used automatically.
+    bool two_candidates = false;
 };
 
 // Exact nearest-neighbor index over a fixed set of 3D points.  Every query

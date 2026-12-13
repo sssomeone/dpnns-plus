@@ -63,10 +63,17 @@ change, only the speed:
 ```cpp
 dpnn::GridOptions grid;
 grid.resolution = 96;    // cells per axis (0: from the size, -1: no grid)
+grid.two_candidates = true; // optional, defaults to false
 grid.extent = 10.0;      // grid box = data box scaled by 10 about its center
 // or an explicit box: grid.box_min = {...}; grid.box_max = {...};
 dpnn::NearestNeighbor index(points, /*threads=*/0, grid);
 ```
+
+Grid construction streams two layers of corner paths per worker. The optional
+two-candidate grid precomputes where to resume scanning after either outcome
+of the first distance comparison. It can save work on repeated 1-NN queries
+at some extra construction cost. Both layouts use 8 bytes per cell. Above
+4,194,304 distinct points the ordinary grid is used automatically.
 
 Link with `add_subdirectory(dpnns-plus)` and `target_link_libraries(app PRIVATE dpnn)`.
 See `include/dpnn/dpnn.hpp` for the full interface.

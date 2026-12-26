@@ -26,6 +26,22 @@ target_include_directories(dpnn PUBLIC
     $<INSTALL_INTERFACE:include>)
 target_link_libraries(dpnn PRIVATE CGAL::CGAL PUBLIC CGAL::TBB_support)
 
+# The DAG, grid and interleaved batch algorithm also run on scalar targets.
+# Only request AVX2 when all target processors support these instructions.
+option(DPNN_AVX2 "Build for processors with AVX2" OFF)
+if(DPNN_AVX2)
+    if(MSVC)
+        target_compile_options(dpnn PRIVATE /arch:AVX2)
+    else()
+        target_compile_options(dpnn PRIVATE -mavx2)
+    endif()
+endif()
+# Preserve the order of squared-distance operations, including on CPUs
+# whose default target features include fused multiply-add.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
+    target_compile_options(dpnn PRIVATE -ffp-contract=off)
+endif()
+
 # Link-time optimization in release builds where the toolchain supports it.
 include(CheckIPOSupported)
 check_ipo_supported(RESULT DPNN_IPO OUTPUT DPNN_IPO_ERROR)
@@ -37,6 +53,14 @@ option(DPNN_BUILD_EXAMPLES "Build the example program" ON)
 if(DPNN_BUILD_EXAMPLES)
     add_executable(dpnn_example examples/example.cpp)
     target_link_libraries(dpnn_example PRIVATE dpnn)
+endif()
+
+option(DPNN_BUILD_TESTS "Build nearest-neighbor regression checks" OFF)
+if(DPNN_BUILD_TESTS)
+    enable_testing()
+    add_executable(dpnn_nearest_test tests/nearest.cpp)
+    target_link_libraries(dpnn_nearest_test PRIVATE dpnn)
+    add_test(NAME dpnn_nearest COMMAND dpnn_nearest_test)
 endif()
 
 install(TARGETS dpnn ARCHIVE DESTINATION lib)

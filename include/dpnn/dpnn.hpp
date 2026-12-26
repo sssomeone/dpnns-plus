@@ -25,8 +25,8 @@ using Point = std::array<double, 3>;
 struct GridOptions {
     // Cells per axis.  0 chooses it from the number of points n:
     // clamp(8 * round(cbrt(8 n) / 8), 16, 128), that is 64 near 25K points
-    // and 128 from about 240K points on, and no grid below 8192 points.  A negative value builds no grid.  Building the grid walks
-    // (G + 1)^3 corners and stores 8 bytes per cell.
+    // and 128 from about 240K points on, and no grid below 8192 points.
+    // A negative resolution disables the grid. A cell stores 4 or 8 bytes.
     int resolution = 0;
     // Side of the grid box relative to the bounding box of the points, about
     // the same center: 2 grows the box by half its side in every direction.
@@ -35,14 +35,14 @@ struct GridOptions {
     // An explicit grid box instead (used when box_min < box_max on every axis).
     Point box_min = {0, 0, 0};
     Point box_max = {0, 0, 0};
-    // Precompute both branches of the first comparison, still at 8 bytes
+    // Precompute both branches of the first comparison, at 8 bytes
     // per cell. Above 2^22 points the ordinary grid is used automatically.
     bool two_candidates = false;
 };
 
 // Exact nearest-neighbor index over a fixed set of 3D points.  Every query
 // returns indices into the input array.  Duplicate input points are indexed
-// once; a query then returns one of their indices.
+// once, using the first row with those coordinates.
 class NearestNeighbor {
 public:
     // Builds the index.  threads = 1 builds serially, threads > 1 uses that

@@ -2,7 +2,7 @@
 // Public API: include/dpnn/dpnn.hpp
 //
 //  * Preprocessing inserts the points into a Delaunay triangulation in a
-//    BRIO order (random levels, Hilbert order inside each level).  When a
+//    BRIO order (Hilbert order inside each level). When a
 //    point is inserted, it becomes a successor of every earlier point it is
 //    adjacent to; these successor lists form the successor DAG of DP-NNS.
 //    The insertion runs in parallel one level at a time: the levels keep
@@ -15,6 +15,9 @@
 //  * Batches of queries are processed in Morton order for cache locality.
 #include "dpnn/dpnn.hpp"
 
+#if defined(__AVX2__) || defined(_M_X64) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -27,6 +30,7 @@
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -185,6 +189,26 @@ struct Vec3 {
     double z() const { return Z; }
 };
 
+// Borrow the input only while the constructor copies it into the points
+// used by the spatial sort. The vector and flat-array APIs each retain their
+// own element type and bounds.
+struct BuildInput {
+    const dpnn::Point* points;
+    const double* xyz;
+    std::size_t count;
+
+    explicit BuildInput(const std::vector<dpnn::Point>& p)
+        : points(p.data()), xyz(nullptr), count(p.size()) {}
+    BuildInput(const double* p, std::size_t n)
+        : points(nullptr), xyz(p), count(n) {
+        if (!p && n) throw std::invalid_argument("dpnn: null point array");
+    }
+
+    const double* operator[](std::size_t i) const noexcept {
+        return points ? points[i].data() : xyz + 3 * i;
+    }
+};
+
 uint64_t mix64(uint64_t value) noexcept {
     value ^= value >> 30;
     value *= UINT64_C(0xbf58476d1ce4e5b9);
@@ -338,11 +362,27 @@ int threads_for_size(std::size_t n) {
 
 // Incremental Delaunay insertion stops scaling before all cores of a large
 // machine are useful because of lock contention.
+// Earlier oneTBB releases only expose the NUMA overload by default.
+// Core placement is a hint, independent of insertion and query semantics.
+template<class Constraints>
+void preferPhysicalCores(Constraints& c) {
+    if constexpr (requires { c.set_max_threads_per_core(1); })
+        c.set_max_threads_per_core(1);
+}
+
+template<class Constraints>
+int availableConcurrency(const Constraints& c) {
+    if constexpr (requires { tbb::info::default_concurrency(c); })
+        return tbb::info::default_concurrency(c);
+    else
+        return tbb::info::default_concurrency(c.numa_id);
+}
+
 int auto_build_threads(int numa_id, bool big_build) {
     tbb::task_arena::constraints constraints;
-    constraints.set_max_threads_per_core(1);
+    preferPhysicalCores(constraints);
     if (numa_id != tbb::task_arena::automatic) constraints.set_numa_id(numa_id);
-    const int available = std::max(1, tbb::info::default_concurrency(constraints));
+    const int available = std::max(1, availableConcurrency(constraints));
     if (big_build && available >= 64) return 64;
     if (available >= 32) return 32;
     if (available >= 16) return 16;
@@ -361,6 +401,18 @@ inline double sqDist(double ax, double ay, double az, double bx, double by, doub
     return (ax - bx) * (ax - bx) + (ay - by) * (ay - by) + (az - bz) * (az - bz);
 }
 
+// Temporary view of the incoming edges at the instant each site was
+// inserted. The grid builder borrows the original per-worker packets
+// without constructing a second CSR. Their buffers move here before the
+// triangulation is released, and die when the constructor returns.
+struct InsertionStars {
+    bool collect = false;
+    RawVector<const std::uint64_t*> packets;
+    std::vector<RawVector<std::uint64_t>> storage;
+};
+#include "spatial_order.hpp"
+#include "compact_delaunay.hpp"
+
 // ============================================================================
 // The index: successor DAG, start grid and queries.  Node indices follow the
 // insertion order sigma (BRIO); `rank` is the order in which the insertions
@@ -368,8 +420,8 @@ inline double sqDist(double ax, double ay, double az, double bx, double by, doub
 // ============================================================================
 class DpnnCore {
 public:
-    DpnnCore(const std::vector<Vec3>& input, int threads, const GridOptions& grid) {
-        const std::size_t N = input.size();
+    DpnnCore(BuildInput input, int threads, const GridOptions& grid) {
+        const std::size_t N = input.count;
         if (N > std::numeric_limits<uint32_t>::max())
             throw std::length_error("dpnn supports at most UINT32_MAX points");
         const int size_cap = threads_for_size(N);
@@ -384,12 +436,22 @@ public:
                                static_cast<std::size_t>(std::max(1, nthreads)));
 
         std::jthread dt_reaper;
+        InsertionStars stars;
         auto build = [&] {
+            if (!serial && CompactTriangulation::enabled(N)) {
+                std::vector<Vec3> sortedPts;
+                std::vector<int> sortedIds;
+                const auto levels = spatialOrder(input, sortedPts, sortedIds);
+                stars.collect = grid.resolution > 0 || (grid.resolution == 0 && sortedPts.size() >= 8192);
+                buildParallel(sortedPts, std::move(sortedIds), nthreads, dt_reaper, levels, stars);
+                return;
+            }
             std::vector<Point_with_info> pts(N);
             std::vector<uint64_t> fingerprints(N);
             std::atomic<bool> all_finite{true};
             auto fill_point = [&](std::size_t i) {
-                const double x = input[i].x(), y = input[i].y(), z = input[i].z();
+                const double* p = input[i];
+                const double x = p[0], y = p[1], z = p[2];
                 if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
                     all_finite.store(false, std::memory_order_relaxed);
                 pts[i] = Point_with_info(Point_3(x, y, z), static_cast<unsigned>(i));
@@ -452,19 +514,20 @@ public:
                 });
             std::vector<Point_with_info>().swap(pts);
             if (serial) buildSerial(sortedPts, std::move(sortedIds));
-            else        buildParallel(sortedPts, std::move(sortedIds), nthreads, dt_reaper);
+            else        buildParallel(sortedPts, std::move(sortedIds), nthreads, dt_reaper, brio_level_bounds(n), stars);
         };
 
         if (serial) {
             build();
         } else {
             tbb::task_arena::constraints constraints;
-            constraints.set_max_concurrency(nthreads).set_max_threads_per_core(1);
+            constraints.set_max_concurrency(nthreads);
+            preferPhysicalCores(constraints);
             if (numa_id != tbb::task_arena::automatic) constraints.set_numa_id(numa_id);
             tbb::task_arena arena(constraints);
             arena.execute(build);
         }
-        buildStartGrid(grid);
+        buildStartGrid(grid, stars);
         if (dt_reaper.joinable()) dt_reaper.join();
     }
 
@@ -475,10 +538,10 @@ public:
     uint32_t nearest(const Vec3& p) const { return static_cast<uint32_t>(ids[walk(p)]); }
 
     // Batch of Q queries (xyz triples); result[i] answers query i.
-    void nearestBatch(const double* xyz, std::size_t Q, bool parallel, uint32_t* result) const {
+    void nearestBatch(const dpnn::Point* xyz, std::size_t Q, bool parallel, uint32_t* result) const {
         if (Q == 0) return;
         if (Q >= 8192 && Q <= kNoNode &&
-            ((!gridSkip.empty() && gridStart.size() <= kNoNode) ||
+            (((packedGrid || !gridSkip.empty()) && gridStart.size() <= kNoNode) ||
              (!gridPairs.empty() && gridPairs.size() <= kNoNode))) {
             gridBatch(xyz, Q, parallel, result);
             return;
@@ -488,7 +551,7 @@ public:
         const std::vector<uint32_t>& order = order_tls;
         auto run = [&](std::size_t position) {
             const std::size_t qi = order[position];
-            result[qi] = nearest(Vec3(xyz[3 * qi], xyz[3 * qi + 1], xyz[3 * qi + 2]));
+            result[qi] = nearest(Vec3(xyz[qi][0], xyz[qi][1], xyz[qi][2]));
         };
         forBatch(Q, parallel, run);
     }
@@ -580,7 +643,7 @@ public:
     }
 
     // Batch of Q queries; row i of `result` (k ids) answers query i.
-    void knnBatch(const double* xyz, std::size_t Q, std::size_t k, bool parallel,
+    void knnBatch(const dpnn::Point* xyz, std::size_t Q, std::size_t k, bool parallel,
                   uint32_t* result) const {
         if (Q == 0 || k == 0) return;
         if (k == 1) {
@@ -592,7 +655,7 @@ public:
         const std::vector<uint32_t>& order = order_tls;
         auto run = [&](std::size_t position) {
             const std::size_t qi = order[position];
-            knnInto(Vec3(xyz[3 * qi], xyz[3 * qi + 1], xyz[3 * qi + 2]), k, result + qi * k);
+            knnInto(Vec3(xyz[qi][0], xyz[qi][1], xyz[qi][2]), k, result + qi * k);
         };
         forBatch(Q, parallel, run);
     }
@@ -647,7 +710,7 @@ private:
     // precision: each query still starts at its own full-resolution grid entry.
     static constexpr uint32_t kNoNode = std::numeric_limits<uint32_t>::max();
 
-    void gridBatch(const double* xyz, std::size_t count, bool parallel, uint32_t* result) const {
+    void gridBatch(const dpnn::Point* xyz, std::size_t count, bool parallel, uint32_t* result) const {
         constexpr std::size_t buckets = 4096;
         // Offset successive histograms by one cache line to avoid mapping
         // the same bucket in every block to the same L1 cache set.
@@ -671,13 +734,23 @@ private:
             if (blocks == 1) body(0);
             else tbb::parallel_for(std::size_t(0), blocks, body, tbb::static_partitioner());
         };
+        // The center half of the default grid covers the data box. Give it
+        // all 16 Morton bins per axis and clamp only the visit order in the
+        // margins. The full cell address and the descent stay unchanged.
+        // A grid with 32-bit cell IDs has fewer than 2048 cells per axis.
+        uint16_t digit[2048];
+        constexpr uint16_t spread[] = {
+            0, 1, 8, 9, 64, 65, 72, 73, 512, 513, 520, 521, 576, 577, 584, 585
+        };
+        for (int i = 0; i < gridRes; ++i)
+            digit[i] = spread[std::clamp((32 * i + 16) / gridRes - 8, 0, 15)];
         forBlocks([&](std::size_t b) {
             uint32_t* h = offsets + b * stride;
             const std::size_t end = std::min(count, (b + 1) * blockSize);
             for (std::size_t i = b * blockSize; i < end; ++i) {
-                const double* q = xyz + 3 * i;
+                const double* q = xyz[i].data();
                 uint32_t bucket = 0;
-                const auto cell = gridCell(q[0], q[1], q[2], &bucket);
+                const auto cell = gridCell(q[0], q[1], q[2], &bucket, digit);
                 keys[i] = {static_cast<uint32_t>(cell), bucket};  // -1 becomes kNoNode
                 ++h[bucket];
             }
@@ -700,46 +773,61 @@ private:
                 order[h[keys[i].bucket]++] = {keys[i].cell, static_cast<uint32_t>(i)};
         });
         auto walk = [&](const tbb::blocked_range<std::size_t>& r) {
-            if (!gridPairs.empty()) {
-                // Gather cells, resolve both candidate starts, then descend.
-                // Separate passes keep the two initial node loads independent
-                // across queries even when the successor walks are very short.
-                constexpr std::size_t tile = 64;
-                GridPair pairs[tile];
-                WalkStart states[tile];
-                for (std::size_t b = r.begin(); b < r.end(); b += tile) {
-                    const std::size_t n = std::min(tile, r.end() - b);
+            constexpr std::size_t tile = 192;
+            alignas(64) BatchWalk slots[tile];
+            for (std::size_t b = r.begin(); b < r.end(); b += tile) {
+                const std::size_t n = std::min(tile, r.end() - b);
+                // Separate independent grid lookups from the dependent node
+                // loads. A point outside the grid starts at the root.
+                if (packedGrid) {
+                    uint32_t words[tile];
+                    for (std::size_t j = 0; j < n; ++j) {
+                        const uint32_t cell = order[b + j].cell;
+                        words[j] = cell == kNoNode ? root : gridStart[cell];
+                    }
+                    for (std::size_t j = 0; j < n; ++j) {
+                        const uint32_t qi = order[b + j].query, v = words[j] & pairMask;
+                        const auto& q = xyz[qi];
+                        const Node& s = nodes[v];
+                        const double d = sqDist(s.x, s.y, s.z, q[0], q[1], q[2]);
+                        const uint32_t edge = unpackEdge(words[j], s);
+                        slots[j] = {q[0], q[1], q[2], d, v, edge, s.endChild, qi};
+                        prefetchList(edge);
+                    }
+                } else if (!gridPairs.empty()) {
+                    GridPair pairs[tile];
                     for (std::size_t j = 0; j < n; ++j) {
                         const uint32_t cell = order[b + j].cell;
                         pairs[j] = cell == kNoNode ? GridPair{root, root} : gridPairs[cell];
                     }
                     for (std::size_t j = 0; j < n; ++j) {
-                        const double* q = xyz + 3 * std::size_t(order[b + j].query);
-                        states[j] = chooseStart(pairs[j], Vec3(q[0], q[1], q[2]));
+                        const uint32_t qi = order[b + j].query;
+                        const auto& q = xyz[qi];
+                        const WalkStart start = chooseStart(pairs[j], Vec3(q[0], q[1], q[2]));
+                        slots[j] = {q[0], q[1], q[2], start.distance, start.node, start.edge, start.end, qi};
+                        prefetchList(start.edge);
+                    }
+                } else {
+                    uint32_t starts[tile], edges[tile];
+                    for (std::size_t j = 0; j < n; ++j) {
+                        const uint32_t cell = order[b + j].cell;
+                        starts[j] = cell == kNoNode ? root : gridStart[cell];
+                        edges[j] = cell == kNoNode ? nodes[root].firstChild : gridSkip[cell];
                     }
                     for (std::size_t j = 0; j < n; ++j) {
                         const uint32_t qi = order[b + j].query;
-                        const double* q = xyz + 3 * std::size_t(qi);
-                        result[qi] = ids[finishWalk(states[j], Vec3(q[0], q[1], q[2]))];
+                        const auto& q = xyz[qi];
+                        const Node& s = nodes[starts[j]];
+                        const double d = sqDist(s.x, s.y, s.z, q[0], q[1], q[2]);
+                        slots[j] = {q[0], q[1], q[2], d, starts[j], edges[j], s.endChild, qi};
+                        prefetchList(edges[j]);
                     }
                 }
-                return;
-            }
-            // Issue independent grid reads together before the dependent walks.
-            constexpr std::size_t tile = 64;
-            uint32_t starts[tile], edges[tile];
-            for (std::size_t b = r.begin(); b < r.end(); b += tile) {
-                const std::size_t n = std::min(tile, r.end() - b);
-                for (std::size_t j = 0; j < n; ++j) {
-                    const uint32_t cell = order[b + j].cell;
-                    starts[j] = cell == kNoNode ? root : gridStart[cell];
-                    edges[j] = cell == kNoNode ? nodes[root].firstChild : gridSkip[cell];
-                }
-                for (std::size_t j = 0; j < n; ++j) {
-                    const uint32_t qi = order[b + j].query;
-                    const double* q = xyz + 3 * std::size_t(qi);
-                    result[qi] = ids[walkFrom(starts[j], edges[j], q[0], q[1], q[2])];
-                }
+#if defined(__AVX2__)
+                runBatchWalks<true>(slots, n, result);
+#else
+                runBatchWalks<false>(slots, n, result);
+#endif
             }
         };
         if (!parallel) walk(tbb::blocked_range<std::size_t>(0, count));
@@ -758,7 +846,7 @@ private:
     // thread: a fresh multi-megabyte buffer per batch costs page faults that
     // exceed the sort itself.
     // ------------------------------------------------------------------------
-    void queryOrder(const double* xyz, std::size_t Q, bool parallel,
+    void queryOrder(const dpnn::Point* xyz, std::size_t Q, bool parallel,
                     std::vector<uint32_t>& order) const {
         order.resize(Q);
         if (Q < 2) {
@@ -777,12 +865,12 @@ private:
                 for (int a = 0; a < 3; ++a) { b.lo[a] = std::min(b.lo[a], q[a]); b.hi[a] = std::max(b.hi[a], q[a]); }
                 return b;
             };
-            const Box first = {{xyz[0], xyz[1], xyz[2]}, {xyz[0], xyz[1], xyz[2]}};
+            const Box first = {{xyz[0][0], xyz[0][1], xyz[0][2]}, {xyz[0][0], xyz[0][1], xyz[0][2]}};
             Box box = first;
             if (parallel) {
                 box = tbb::parallel_reduce(tbb::blocked_range<std::size_t>(0, Q, 4096), first,
                     [&](const tbb::blocked_range<std::size_t>& r, Box b) {
-                        for (std::size_t i = r.begin(); i != r.end(); ++i) b = grow(b, xyz + 3 * i);
+                        for (std::size_t i = r.begin(); i != r.end(); ++i) b = grow(b, xyz[i].data());
                         return b;
                     },
                     [](Box a, const Box& b) {
@@ -790,7 +878,7 @@ private:
                         return a;
                     });
             } else {
-                for (std::size_t i = 0; i < Q; ++i) box = grow(box, xyz + 3 * i);
+                for (std::size_t i = 0; i < Q; ++i) box = grow(box, xyz[i].data());
             }
             for (int a = 0; a < 3; ++a) {
                 const double span = box.hi[a] - box.lo[a];
@@ -812,7 +900,7 @@ private:
         auto key_of = [&](std::size_t i) {
             uint64_t code = 0;
             for (int a = 0; a < 3; ++a) {
-                const double t = (xyz[3 * i + a] - lo[a]) * scale[a];
+                const double t = (xyz[i][a] - lo[a]) * scale[a];
                 const uint64_t c = t <= 0 ? 0 : t >= 255.0 ? 255 : static_cast<uint64_t>(t);
                 code |= morton_expand21(c) << a;
             }
@@ -892,7 +980,7 @@ private:
     // Each grid cell stores the deepest such node, and a nearest-neighbor walk
     // starts there instead of at the root; from c on, it takes the same steps.
     // ------------------------------------------------------------------------
-    std::vector<uint32_t> gridStart;   // cell -> start node
+    std::vector<uint32_t> gridStart;   // cell -> start node or packed (node, skip)
     std::vector<uint32_t> gridSkip;    // cell -> first edge of the start node to scan
     int gridRes = 0;                   // cells per axis; 0 = no grid
     double gridLo[3] = {0, 0, 0}, gridStep[3] = {1, 1, 1};
@@ -904,6 +992,10 @@ private:
     // The scan of the first node begins at edge `first`.
     uint32_t walkFrom(uint32_t cur, uint32_t first, double px, double py, double pz) const {
         double minDis = sqDist(nodes[cur].x, nodes[cur].y, nodes[cur].z, px, py, pz);
+#if defined(__AVX2__)
+        if (nodes.size() >= kVectorPointThreshold)
+            return finishVectorWalk({px, py, pz, minDis, cur, first, nodes[cur].endChild, 0});
+#endif
         for (bool moved = true; moved;) {
             moved = false;
             const uint32_t end = nodes[cur].endChild;
@@ -928,6 +1020,10 @@ private:
         const std::ptrdiff_t cell = gridCell(p.x(), p.y(), p.z());
         if (cell < 0) return walkFrom(root, nodes[root].firstChild, p.x(), p.y(), p.z());
         const std::size_t c = static_cast<std::size_t>(cell);
+        if (packedGrid) {
+            const uint32_t word = gridStart[c], v = word & pairMask;
+            return walkFrom(v, unpackEdge(word, nodes[v]), p.x(), p.y(), p.z());
+        }
         if (!gridPairs.empty()) return finishWalk(chooseStart(gridPairs[c], p), p);
         return walkFrom(gridStart[c], gridSkip[c], p.x(), p.y(), p.z());
     }
@@ -940,8 +1036,27 @@ private:
         unsigned size;
     };
 
+    // A coordinate just below a face can round onto it in gridCell.
+    // Pad both sides of every face, including shared corners. For a box
+    // displacement h the squared-distance difference changes by
+    // -2 (b-a).h. Store twice the coordinate uncertainty in drift.
+    void gridBounds(int G, const double step[3], double radius[3], double drift[3]) const {
+        for (int d = 0; d < 3; ++d) {
+            const double pad = 32 * std::numeric_limits<double>::epsilon() *
+                               (std::abs(gridLo[d]) + G * step[d]);
+            radius[d] = 0.5 * step[d] + pad;
+            drift[d] = 2 * pad;
+        }
+    }
+
+    static double gridError(const Node& a, const Node& b, double da, double db, const double drift[3]) {
+        return 1.e-13 * (da + db) + 1.e-300 + std::abs(b.x - a.x) * drift[0] +
+               std::abs(b.y - a.y) * drift[1] + std::abs(b.z - a.z) * drift[2];
+    }
+
+    template<bool certify = false>
     void recordGridPath(double x, double y, double z, uint32_t v, uint32_t first,
-                        GridPath& path) const {
+                        GridPath& path, const double* drift = nullptr) const {
         double best = sqDist(nodes[v].x, nodes[v].y, nodes[v].z, x, y, z);
         unsigned slot = 0;
         for (;;) {
@@ -950,6 +1065,16 @@ private:
             for (; edge < node.endChild; ++edge) {
                 const Node& c = nodes[children[edge]];
                 const double d = sqDist(c.x, c.y, c.z, x, y, z);
+                if constexpr (certify) {
+                    // A corner is shared by cells on BOTH sides. If the
+                    // comparison can flip in its rounding neighborhood,
+                    // keep the current site and leave this edge unskipped.
+                    if (!(std::abs(d - best) > gridError(node, c, best, d, drift))) {
+                        path.steps[slot] = {rank[v], v, edge};
+                        path.size = slot + 1;
+                        return;
+                    }
+                }
                 if (d < best) { best = d; break; }
             }
             // As in the original truncated records, the last slot is always
@@ -1032,12 +1157,8 @@ private:
             start.resize(cells);
             if (skip) skip->resize(cells);
         }
-        double radius[3] = {};
-        if (paired) {
-            for (int d = 0; d < 3; ++d)
-                radius[d] = 0.5 * step[d] + 32 * std::numeric_limits<double>::epsilon() *
-                            (std::abs(gridLo[d]) + G * step[d]);
-        }
+        double radius[3], drift[3];
+        gridBounds(G, step, radius, drift);
         // A worker streams its tile along z. Only the two faces bounding
         // the current layer are live. Adjacent tiles recompute shared corners.
         // Keep enough independent tiles even on the coarse levels.
@@ -1062,10 +1183,10 @@ private:
                                 const auto from = Gc ? corner_start(x0 + x, y0 + y, k)
                                     : std::pair<uint32_t, uint32_t>(root, nodes[root].firstChild);
                                 GridPath& path = curr[y * pitch + x];
-                                recordGridPath(gridLo[0] + step[0] * double(x0 + x),
-                                               gridLo[1] + step[1] * double(y0 + y),
-                                               gridLo[2] + step[2] * double(k),
-                                               from.first, from.second, path);
+                                recordGridPath<true>(gridLo[0] + step[0] * double(x0 + x),
+                                                     gridLo[1] + step[1] * double(y0 + y),
+                                                     gridLo[2] + step[2] * double(k),
+                                                     from.first, from.second, path, drift);
                             }
                         }
                         if (k > z0) {
@@ -1094,6 +1215,142 @@ private:
             }, tbb::simple_partitioner());
     }
 
+    // The eight children of a coarse cell share the point (x,y,z). Bit u
+    // identifies the child extending towards (+x,+y,+z) for set bits 1,2,4
+    // and the opposite direction for cleared bits. Return only children in
+    // which a is strictly closer than b throughout the closed box.
+    //
+    // D_b(p+h) - D_a(p+h) = D_b(p) - D_a(p) - 2 (b-a).h, D = squared distance.
+    // Each axis can independently subtract at most max(0, signed delta).
+    // span is twice the child width. The slack covers
+    // rounding in the squared distances and support terms. All terms being
+    // subtracted are nonnegative, so a passing test has total support at
+    // most D_b. Ambiguous or nonfinite comparisons keep the earlier start
+    // or the earlier edge.
+    static unsigned closerInChildren(const Node& a, const Node& b, double da,
+                                     double x, double y, double z, const double span[3],
+                                     const double drift[3]) {
+        const double db = sqDist(b.x, b.y, b.z, x, y, z);
+        const double dx = (b.x - a.x) * span[0];
+        const double dy = (b.y - a.y) * span[1];
+        const double dz = (b.z - a.z) * span[2];
+        const double f = db - da - gridError(a, b, da, db, drift);
+        if (f > std::abs(dx) + std::abs(dy) + std::abs(dz)) return 0xffu;
+        if (!(f > 0)) return 0;
+#if defined(__AVX2__)
+        const auto vx = _mm256_set_pd(dx, -dx, dx, -dx);
+        const auto vy = _mm256_set_pd(dy, dy, -dy, -dy);
+        const auto zero = _mm256_setzero_pd();
+        const auto xy = _mm256_add_pd(_mm256_max_pd(zero, vx), _mm256_max_pd(zero, vy));
+        const auto lo = _mm256_set1_pd(f - std::max(0., -dz));
+        const auto hi = _mm256_set1_pd(f - std::max(0.,  dz));
+        return unsigned(_mm256_movemask_pd(_mm256_cmp_pd(xy, lo, _CMP_LT_OQ))) |
+              (unsigned(_mm256_movemask_pd(_mm256_cmp_pd(xy, hi, _CMP_LT_OQ))) << 4);
+#else
+        unsigned mask = 0;
+        for (unsigned u = 0; u < 8; ++u) {
+            const double xy = std::max(0., (u & 1) ? dx : -dx) + std::max(0., (u & 2) ? dy : -dy);
+            if (xy < f - std::max(0., (u & 4) ? dz : -dz)) mask |= 1u << u;
+        }
+        return mask;
+#endif
+    }
+
+    // One center walk gives candidates for all eight children. A site is
+    // a record minimum at insertion exactly in its then Voronoi cell.
+    // The incoming edges list all Delaunay neighbors at that instant, so
+    // intersecting just their half-spaces certifies a start for an entire
+    // child. A truncated center path can only omit a possible improvement.
+    // The coarse start is always the first record and covers every child.
+    void gridFromStars(int G, const double step[3], std::vector<uint32_t>& start,
+                       std::vector<uint32_t>* skip, bool paired, const InsertionStars& stars, bool pack = false) {
+        if (stars.packets.empty() || G < 16 || G % 2 ||
+            !(step[0] > 0 && step[1] > 0 && step[2] > 0) ||
+            !std::isfinite(G * (step[0] + step[1] + step[2]))) {
+            gridStarts(G, step, start, skip, paired);
+            return;
+        }
+        const std::size_t n = G, g = n / 2;
+        std::vector<uint32_t> coarse, coarseSkip;
+        const double coarseStep[3] = {2 * step[0], 2 * step[1], 2 * step[2]};
+        gridFromStars(int(g), coarseStep, coarse, &coarseSkip, false, stars);
+        if (pack) {
+            packedGrid = true;
+            skip = nullptr;
+        }
+        const std::size_t size = n * n * n;
+        if (paired) gridPairs.resize(size);
+        else {
+            start.resize(size);
+            if (skip) skip->resize(size);
+        }
+        double radius[3], drift[3];
+        gridBounds(G, step, radius, drift);
+        const double span[3] = {2 * step[0], 2 * step[1], 2 * step[2]};
+        const std::size_t offsets[8] = {0, 1, n, n + 1, n*n, n*n + 1, n*n + n, n*n + n + 1};
+        tbb::parallel_for(tbb::blocked_range<std::size_t>(0, g * g, 2), [&](const auto& r) {
+            for (std::size_t line = r.begin(); line < r.end(); ++line) {
+                const auto j = 2 * (line % g), k = 2 * (line / g);
+                const double y = gridLo[1] + step[1] * (j + 1);
+                const double z = gridLo[2] + step[2] * (k + 1);
+                for (std::size_t i = 0; i < n; i += 2) {
+                    const double x = gridLo[0] + step[0] * (i + 1);
+                    const std::size_t cell = (k * n + j) * n + i;
+                    const std::size_t coarseCell = line * g + i / 2;
+                    const uint32_t parent = coarse[coarseCell], first = coarseSkip[coarseCell];
+                    GridPath path;
+                    recordGridPath(x, y, z, parent, first, path);
+                    unsigned pending = 0xffu;
+                    uint32_t starts[8], edges[8];
+                    for (unsigned t = path.size; pending && t-- > 0;) {
+                        const uint32_t v = path.steps[t].node;
+                        const Node& a = nodes[v];
+                        const double da = sqDist(a.x, a.y, a.z, x, y, z);
+                        unsigned mask = pending;
+                        if (v != parent) {
+                            const uint64_t* item = stars.packets[v];
+                            const uint32_t count = uint32_t(*item++);
+                            for (uint32_t e = 0; e < count; ++e) {
+                                const Node& b = nodes[uint32_t(item[e] >> 32)];
+                                mask &= closerInChildren(a, b, da, x, y, z, span, drift);
+                                if (!mask) break;
+                            }
+                        }
+                        if (!mask) continue;
+                        pending ^= mask;
+                        // A child is done at the first edge that could
+                        // improve the answer anywhere inside its box.
+                        uint32_t edge = v == parent ? first : a.firstChild;
+                        while (mask) {
+                            unsigned ready = mask;
+                            if (edge < a.endChild)
+                                ready &= ~closerInChildren(a, nodes[children[edge]], da, x, y, z, span, drift);
+                            mask ^= ready;
+                            for (; ready; ready &= ready - 1) {
+                                const unsigned u = std::countr_zero(ready);
+                                starts[u] = v;
+                                edges[u] = edge;
+                            }
+                            ++edge;
+                        }
+                    }
+                    for (unsigned u = 0; u < 8; ++u) {
+                        const auto dst = cell + offsets[u];
+                        if (paired)
+                            gridPairs[dst] = makeGridPair(starts[u], edges[u], i + (u & 1), j + ((u >> 1) & 1),
+                                                          k + (u >> 2), radius);
+                        else if (pack)
+                            start[dst] = encodeGridStart(starts[u], edges[u]);
+                        else {
+                            start[dst] = starts[u];
+                            if (skip) (*skip)[dst] = edges[u];
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     // Optionally store two (node, relative edge) words. The first describes
     // the start, the second its first unskipped successor. Terminal cells
     // repeat the start in the second word.
@@ -1101,6 +1358,26 @@ private:
     std::vector<GridPair> gridPairs;
     static constexpr unsigned pairBits = 22;
     static constexpr uint32_t pairMask = (1u << pairBits) - 1;
+
+    // Ordinary grid on a small enough index: one 32-bit word per cell.
+    // Store the node in 22 bits and the relative edge in 10 bits. For
+    // out-degree >= 1024, use the smallest power-of-two unit that fits the
+    // entire list. Rounding the edge down can only repeat comparisons.
+    bool packedGrid = false;
+
+    static unsigned skipShift(const Node& node) {
+        return std::bit_width((node.endChild - node.firstChild) >> (32 - pairBits));
+    }
+
+    uint32_t encodeGridStart(uint32_t v, uint32_t edge) const {
+        const Node& node = nodes[v];
+        const uint32_t skip = (edge - node.firstChild) >> skipShift(node);
+        return v | (skip << pairBits);
+    }
+
+    static uint32_t unpackEdge(uint32_t word, const Node& node) {
+        return node.firstChild + ((word >> pairBits) << skipShift(node));
+    }
 
     GridPair makeGridPair(uint32_t s, uint32_t first, std::size_t i, std::size_t j,
                           std::size_t k, const double radius[3]) const {
@@ -1160,6 +1437,10 @@ private:
     }
 
     uint32_t finishWalk(WalkStart w, const Vec3& p) const {
+#if defined(__AVX2__)
+        if (nodes.size() >= kVectorPointThreshold)
+            return finishVectorWalk({p.x(), p.y(), p.z(), w.distance, w.node, w.edge, w.end, 0});
+#endif
         while (w.edge < w.end) {
             const uint32_t child = children[w.edge++];
             const Node& c = nodes[child];
@@ -1167,6 +1448,134 @@ private:
             if (dc < w.distance) w = {child, c.firstChild, c.endChild, dc};
         }
         return w.node;
+    }
+
+    // A walk yields when it changes node. Prefetch the next list before
+    // working on other queries, hiding the memory latency of deep nodes.
+    struct BatchWalk {
+        double x, y, z, best;
+        uint32_t node, edge, end, query;
+    };
+
+    void prefetchList(uint32_t edge) const {
+#if defined(__clang__) || defined(__GNUC__)
+        __builtin_prefetch(children.data() + edge);
+#elif defined(_M_X64) || defined(_M_IX86)
+        _mm_prefetch(reinterpret_cast<const char*>(children.data() + edge), _MM_HINT_T0);
+#else
+        (void)edge;
+#endif
+    }
+
+    template<bool four>
+    bool advanceBatchWalk(BatchWalk& w) const {
+        const Node* data = nodes.data();
+        auto jump = [&](uint32_t child, double d) {
+            w.best = d;
+            w.node = child;
+            w.edge = data[child].firstChild;
+            w.end = data[child].endChild;
+            prefetchList(w.edge);
+            return true;
+        };
+        std::size_t edge = w.edge;
+#if defined(__AVX2__)
+        if constexpr (four) {
+            // Four contiguous loads per group, one per 32-byte node. Unpack
+            // xyz across lanes, discarding the last word with the list bounds.
+            // Match sqDist's operation order. The lowest set bit selects the
+            // first strictly closer successor, even when several qualify.
+            const __m256d px = _mm256_set1_pd(w.x);
+            const __m256d py = _mm256_set1_pd(w.y);
+            const __m256d pz = _mm256_set1_pd(w.z);
+            const __m256d best = _mm256_set1_pd(w.best);
+            // A short tail may share its vector load with the following
+            // list. Never cross the CSR allocation. Ignore all lanes past
+            // this node's end even if their distances are smaller.
+            const std::size_t stop = std::min<std::size_t>(
+                w.end, children.size() >= 3 ? children.size() - 3 : 0);
+            for (; edge < stop; edge += 4) {
+                const auto a = std::bit_cast<__m256d>(data[children[edge]]);
+                const auto b = std::bit_cast<__m256d>(data[children[edge + 1]]);
+                const auto c = std::bit_cast<__m256d>(data[children[edge + 2]]);
+                const auto d = std::bit_cast<__m256d>(data[children[edge + 3]]);
+                const auto xz0 = _mm256_unpacklo_pd(a, b);
+                const auto xz1 = _mm256_unpacklo_pd(c, d);
+                const auto y0 = _mm256_unpackhi_pd(a, b);
+                const auto y1 = _mm256_unpackhi_pd(c, d);
+                const auto dx = _mm256_sub_pd(_mm256_permute2f128_pd(xz0, xz1, 0x20), px);
+                const auto dy = _mm256_sub_pd(_mm256_permute2f128_pd(y0, y1, 0x20), py);
+                const auto dz = _mm256_sub_pd(_mm256_permute2f128_pd(xz0, xz1, 0x31), pz);
+                const auto xy = _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy));
+                const auto dist = _mm256_add_pd(xy, _mm256_mul_pd(dz, dz));
+                // Each true double lane contributes eight consecutive bits.
+                const auto closer = _mm256_cmp_pd(dist, best, _CMP_LT_OQ);
+                const unsigned mask = static_cast<unsigned>(
+                    _mm256_movemask_epi8(_mm256_castpd_si256(closer)));
+                if (mask) {
+                    const unsigned lane = std::countr_zero(mask) / 8;
+                    if (lane >= w.end - edge) return false;
+                    alignas(32) double values[4];
+                    _mm256_store_pd(values, dist);
+                    return jump(children[edge + lane], values[lane]);
+                }
+            }
+        }
+#endif
+        for (; edge < w.end; ++edge) {
+            const uint32_t child = children[edge];
+            const Node& n = data[child];
+            const double d = sqDist(n.x, n.y, n.z, w.x, w.y, w.z);
+            if (d < w.best) return jump(child, d);
+        }
+        return false;
+    }
+
+#if defined(__AVX2__)
+    // Isolated queries benefit from four independent node loads on large
+    // indexes. Keep the scalar loop for short, cache-resident searches.
+    static constexpr std::size_t kVectorPointThreshold = 1'000'000;
+
+    uint32_t finishVectorWalk(BatchWalk w) const {
+        while (advanceBatchWalk<true>(w)) {}
+        return w.node;
+    }
+#endif
+
+    template<bool four>
+    void runBatchWalks(BatchWalk* slots, std::size_t count, uint32_t* result) const {
+        // Keep eight walks in flight. Replace each finished walk with the
+        // next unused query. Once all queries have started, drain the tail.
+        constexpr std::size_t width = 8;
+        std::size_t next = width;
+        // One round can retire at most 'width' walks. With that much
+        // reserve, all eight slot addresses are known at compile time.
+        if constexpr (four) {
+            while (next + width <= count) {
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+                for (std::size_t i = 0; i < width; ++i) {
+                    BatchWalk& w = slots[i];
+                    if (!advanceBatchWalk<four>(w)) {
+                        result[w.query] = ids[w.node];
+                        w = slots[next++];
+                    }
+                }
+            }
+        }
+        for (std::size_t turn = 0; next < count; ++turn) {
+            BatchWalk& w = slots[turn % width];
+            if (!advanceBatchWalk<four>(w)) {
+                result[w.query] = ids[w.node];
+                w = slots[next++];
+            }
+        }
+        for (std::size_t i = 0; i < std::min(width, count); ++i) {
+            BatchWalk& w = slots[i];
+            while (advanceBatchWalk<four>(w)) {}
+            result[w.query] = ids[w.node];
+        }
     }
 
     // By default G is chosen from the size: about eight cells per point, a
@@ -1177,7 +1586,7 @@ private:
     // Below 8192 points no grid is built, as the walks are short anyway.  The grid
     // covers the data box scaled by `extent` about its center, or the box
     // given in the options.
-    void buildStartGrid(const GridOptions& options) {
+    void buildStartGrid(const GridOptions& options, const InsertionStars& stars) {
         const std::size_t N = nodes.size();
         if (N == 0 || options.resolution < 0) return;
         if (options.resolution == 0 && N < 8192) return;
@@ -1193,13 +1602,16 @@ private:
                 gridLo[d] = options.box_min[d];
                 gridStep[d] = (options.box_max[d] - options.box_min[d]) / G;
             }
+            for (int d = 0; d < 3; ++d)
+                if (!(gridStep[d] > 0) || !std::isfinite(std::abs(gridLo[d]) + G * gridStep[d])) return;
             gridRes = G;
-            gridStarts(G, gridStep, gridStart, &gridSkip, paired);
+            gridFromStars(G, gridStep, gridStart, &gridSkip, paired, stars, !paired && N <= pairMask + 1u);
             return;
         }
         const double margin = (options.extent - 1) / 2;
         struct Box { double lo[3], hi[3]; };
-        const Box empty = {{1e300, 1e300, 1e300}, {-1e300, -1e300, -1e300}};
+        constexpr double inf = std::numeric_limits<double>::infinity();
+        const Box empty = {{inf, inf, inf}, {-inf, -inf, -inf}};
         const Box box = tbb::parallel_reduce(
             tbb::blocked_range<std::size_t>(0, N, 16384), empty,
             [&](const tbb::blocked_range<std::size_t>& r, Box b) {
@@ -1218,29 +1630,30 @@ private:
             gridLo[d] = box.lo[d] - margin * span;
             gridStep[d] = (1 + 2 * margin) * span / G;
         }
+        for (int d = 0; d < 3; ++d)
+            if (!(gridStep[d] > 0) || !std::isfinite(std::abs(gridLo[d]) + G * gridStep[d])) return;
         gridRes = G;
-        gridStarts(G, gridStep, gridStart, &gridSkip, paired);
+        gridFromStars(G, gridStep, gridStart, &gridSkip, paired, stars, !paired && N <= pairMask + 1u);
     }
 
     // Cell of a point, or -1 outside the grid.
-    inline std::ptrdiff_t gridCell(double px, double py, double pz, uint32_t* bucket = nullptr) const {
+    inline std::ptrdiff_t gridCell(double px, double py, double pz, uint32_t* bucket = nullptr,
+                                    const uint16_t* digit = nullptr) const {
         if (gridRes == 0) return -1;
         const double fx = (px - gridLo[0]) / gridStep[0], fy = (py - gridLo[1]) / gridStep[1],
                      fz = (pz - gridLo[2]) / gridStep[2];
-        if (bucket) {
-            // Spread each four-bit coordinate into every third bit.
-            static constexpr uint16_t spread[] = {
-                0, 1, 8, 9, 64, 65, 72, 73, 512, 513, 520, 521, 576, 577, 584, 585
-            };
-            const double scale = 16.0 / gridRes;
-            auto digit = [&](double t) {
-                return spread[static_cast<unsigned>(std::min(15.0, std::max(0.0, t * scale)))];
-            };
-            *bucket = digit(fx) | (digit(fy) << 1) | (digit(fz) << 2);
+        if (!(fx >= 0 && fy >= 0 && fz >= 0 && fx < gridRes && fy < gridRes && fz < gridRes)) {
+            if (bucket) {
+                auto clipped = [&](double t) {
+                    return digit[static_cast<unsigned>(std::min(gridRes - 1.0, std::max(0.0, t)))];
+                };
+                *bucket = clipped(fx) | (clipped(fy) << 1) | (clipped(fz) << 2);
+            }
+            return -1;
         }
-        if (!(fx >= 0 && fy >= 0 && fz >= 0 && fx < gridRes && fy < gridRes && fz < gridRes)) return -1;
-        return static_cast<std::ptrdiff_t>(std::size_t(fx) + std::size_t(fy) * gridRes +
-                                           std::size_t(fz) * std::size_t(gridRes) * gridRes);
+        const auto x = static_cast<unsigned>(fx), y = static_cast<unsigned>(fy), z = static_cast<unsigned>(fz);
+        if (bucket) *bucket = digit[x] | (digit[y] << 1) | (digit[z] << 2);
+        return static_cast<std::ptrdiff_t>(x + std::size_t(gridRes) * (y + std::size_t(gridRes) * z));
     }
 
     // ------------------------------------------------------------------------
@@ -1330,21 +1743,50 @@ private:
         }
     }
 
+    void finishNodes(const std::vector<Vec3>& pts, const std::vector<uint32_t>& first_child) {
+        const auto N = pts.size();
+        nodes.resize(N);
+        tbb::parallel_for(tbb::blocked_range<std::size_t>(0, N),
+            [&](const tbb::blocked_range<std::size_t>& r) {
+                for (std::size_t s = r.begin(); s != r.end(); ++s) {
+                    Node& node = nodes[s];
+                    node.x = pts[s].x();
+                    node.y = pts[s].y();
+                    node.z = pts[s].z();
+                    node.firstChild = first_child[s];
+                    node.endChild = first_child[s + 1];
+                }
+            });
+    }
+
     // Parallel build.  The points are inserted concurrently, one BRIO level of
     // sigma at a time: no point of a level is attempted before every point of
     // the earlier levels has committed, so the commit order pi never mixes two
     // levels; inside a level the commit order is free.  The successor edges
     // follow pi (a neighbor present at an insertion always committed earlier),
-    // and every successor list is sorted by pi.  Keeping the levels preserves
-    // the logarithmic expected query cost of the serial order.
+    // and every successor list is sorted by pi.
     void buildParallel(const std::vector<Vec3>& pts, std::vector<int>&& sortedIds, int nthreads,
-                       std::jthread& dt_reaper) {
+                       std::jthread& dt_reaper, const std::vector<std::size_t>& levels,
+                       InsertionStars& stars) {
         const std::size_t N = pts.size();
         ids = std::move(sortedIds);
         if (N == 0) return;
 
+        if (CompactTriangulation::enabled(N)) {
+            auto compact = std::make_unique<CompactTriangulation>();
+            std::vector<uint32_t> firstChild;
+            if (compact->build(pts, levels, nthreads, rank,
+                               firstChild, children, stars)) {
+                dt_reaper = std::jthread([release = std::move(compact)]() mutable { release.reset(); });
+                root = 0;
+                finishNodes(pts, firstChild);
+                return;
+            }
+        }
+
         struct Box { double lo[3], hi[3]; };
-        const Box empty = {{1e30, 1e30, 1e30}, {-1e30, -1e30, -1e30}};
+        constexpr double inf = std::numeric_limits<double>::infinity();
+        const Box empty = {{inf, inf, inf}, {-inf, -inf, -inf}};
         const Box box = tbb::parallel_reduce(
             tbb::blocked_range<std::size_t>(0, N, 16384), empty,
             [&](const tbb::blocked_range<std::size_t>& r, Box b) {
@@ -1367,6 +1809,13 @@ private:
         const double xmax = box.hi[0], ymax = box.hi[1], zmax = box.hi[2];
         const double diag = std::sqrt((xmax-xmin)*(xmax-xmin)+(ymax-ymin)*(ymax-ymin)+(zmax-zmin)*(zmax-zmin));
         const double pad = (diag > 0 ? diag : 1.0) * 1e-3 + 1e-9;
+
+        const int hint_res = std::min(300, std::max(50,
+            static_cast<int>(1.5 * std::cbrt(static_cast<double>(N))) + std::max(0, nthreads - 8)));
+        const double hint_scale[3] = {
+            hint_res / ((xmax + pad) - (xmin - pad)),
+            hint_res / ((ymax + pad) - (ymin - pad)),
+            hint_res / ((zmax + pad) - (zmin - pad))};
 
         // One lock word per vertex (hashed), at least 4N words.
         int lock_bits = 16;
@@ -1407,15 +1856,10 @@ private:
         // away both fails easily and blocks other workers along its path.
         // Every cell of a hint grid remembers one committed vertex inside it,
         // and an insertion starts from the vertex of its own cell.
-        const int hint_res = std::min(300, std::max(50,
-            static_cast<int>(1.5 * std::cbrt(static_cast<double>(N))) + std::max(0, nthreads - 8)));
-        const double hint_scale[3] = {
-            hint_res / ((xmax + pad) - (xmin - pad)),
-            hint_res / ((ymax + pad) - (ymin - pad)),
-            hint_res / ((zmax + pad) - (zmin - pad))};
         auto hint_cell = [&](const Vec3& q) -> std::size_t {
             auto axis = [&](double v, double lo, double scale) {
-                return std::clamp(static_cast<int>((v - lo) * scale), 0, hint_res - 1);
+                const double x = (v - lo) * scale;
+                return !(x > 0) ? 0 : x >= hint_res ? hint_res - 1 : int(x);
             };
             const std::size_t ix = axis(q.x(), xmin - pad, hint_scale[0]);
             const std::size_t iy = axis(q.y(), ymin - pad, hint_scale[1]);
@@ -1550,7 +1994,6 @@ private:
         const std::size_t span = std::max(std::min<std::size_t>(1048576, std::max<std::size_t>(65536, N / 16)),
                                           8 * workers);
         const std::size_t block_size = std::max<std::size_t>(64, span / (4 * workers));
-        const std::vector<std::size_t> levels = brio_level_bounds(N);
         for (std::size_t l = 0; l + 1 < levels.size(); ++l) {
             const std::size_t lo = std::max(levels[l], num_seq), hi = levels[l + 1];
             if (lo >= hi) continue;
@@ -1630,18 +2073,7 @@ private:
             rank[sigmaOfPi[p]] = static_cast<uint32_t>(p);
         });
         root = sigmaOfPi[0];
-        nodes.resize(N);
-        tbb::parallel_for(tbb::blocked_range<std::size_t>(0, N),
-            [&](const tbb::blocked_range<std::size_t>& r) {
-                for (std::size_t s = r.begin(); s != r.end(); ++s) {
-                    Node& node = nodes[s];
-                    node.x = pts[s].x();
-                    node.y = pts[s].y();
-                    node.z = pts[s].z();
-                    node.firstChild = first_child[s];
-                    node.endChild = first_child[s + 1];
-                }
-            });
+        finishNodes(pts, first_child);
     }
 };
 
@@ -1656,22 +2088,25 @@ static_assert(sizeof(Point) == 3 * sizeof(double), "Point must be three packed d
 
 struct NearestNeighbor::Impl {
     DpnnCore core;
-    Impl(const std::vector<Vec3>& pts, int threads, const GridOptions& grid) : core(pts, threads, grid) {}
+    Impl(BuildInput pts, int threads, const GridOptions& grid) : core(pts, threads, grid) {}
 };
 
-NearestNeighbor::NearestNeighbor(const std::vector<Point>& points, int threads, const GridOptions& grid)
-    : NearestNeighbor(reinterpret_cast<const double*>(points.data()), points.size(), threads, grid) {}
-
-NearestNeighbor::NearestNeighbor(const double* xyz, std::size_t num_points, int threads,
-                                 const GridOptions& grid) {
+static void check_grid(const GridOptions& grid) {
     if (grid.resolution > 1024)
         throw std::invalid_argument("dpnn: grid resolution above 1024");
     if (!(grid.extent > 0))
         throw std::invalid_argument("dpnn: grid extent must be positive");
-    std::vector<Vec3> pts;
-    pts.reserve(num_points);
-    for (std::size_t i = 0; i < num_points; ++i) pts.emplace_back(xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]);
-    impl_ = std::make_unique<Impl>(pts, threads, grid);
+}
+
+NearestNeighbor::NearestNeighbor(const std::vector<Point>& points, int threads, const GridOptions& grid) {
+    check_grid(grid);
+    impl_ = std::make_unique<Impl>(BuildInput(points), threads, grid);
+}
+
+NearestNeighbor::NearestNeighbor(const double* xyz, std::size_t num_points, int threads,
+                                 const GridOptions& grid) {
+    check_grid(grid);
+    impl_ = std::make_unique<Impl>(BuildInput(xyz, num_points), threads, grid);
 }
 
 NearestNeighbor::~NearestNeighbor() = default;
@@ -1704,7 +2139,7 @@ std::vector<std::uint32_t> NearestNeighbor::query(const std::vector<Point>& quer
 void NearestNeighbor::query(const std::vector<Point>& queries, std::uint32_t* out,
                             bool parallel) const {
     if (!queries.empty()) require_points(*this);
-    impl_->core.nearestBatch(reinterpret_cast<const double*>(queries.data()), queries.size(),
+    impl_->core.nearestBatch(queries.data(), queries.size(),
                              parallel, out);
 }
 
@@ -1725,7 +2160,7 @@ std::vector<std::uint32_t> NearestNeighbor::query_knn(const std::vector<Point>& 
 void NearestNeighbor::query_knn(const std::vector<Point>& queries, std::size_t k,
                                 std::uint32_t* out, bool parallel) const {
     if (k > size()) throw std::invalid_argument("k cannot exceed the number of indexed points");
-    impl_->core.knnBatch(reinterpret_cast<const double*>(queries.data()), queries.size(), k,
+    impl_->core.knnBatch(queries.data(), queries.size(), k,
                          parallel, out);
 }
 

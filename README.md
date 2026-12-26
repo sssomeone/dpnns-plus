@@ -80,6 +80,12 @@ directly for a single point. Results always refer to the input rows.
 When multiple sites are exactly equidistant, the selected ID can depend
 on the insertion order.
 
+For nearly coincident sites a rounded tie could otherwise hide a closer
+successor. During construction these sites share later branches of the
+walk, in insertion order. Their coordinates and IDs remain distinct.
+Queries use double-precision distances, so extreme scales can still
+cause rounding, underflow or overflow.
+
 For at most 4,194,304 distinct points, the ordinary grid on the compact
 parallel path can use 4 bytes per cell (8 MiB at resolution 128). This
 requires an even resolution of at least 16. Very long scan offsets round

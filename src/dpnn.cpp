@@ -412,6 +412,7 @@ struct InsertionStars {
 };
 #include "spatial_order.hpp"
 #include "compact_delaunay.hpp"
+#include "near_sites.hpp"
 
 // ============================================================================
 // The index: successor DAG, start grid and queries.  Node indices follow the
@@ -527,7 +528,9 @@ public:
             tbb::task_arena arena(constraints);
             arena.execute(build);
         }
-        buildStartGrid(grid, stars);
+        const SiteBounds box = SiteBounds::of(nodes);
+        NearSites{}.protect(nodes, children, rank, box);
+        buildStartGrid(grid, stars, box);
         if (dt_reaper.joinable()) dt_reaper.join();
     }
 
@@ -1586,7 +1589,7 @@ private:
     // Below 8192 points no grid is built, as the walks are short anyway.  The grid
     // covers the data box scaled by `extent` about its center, or the box
     // given in the options.
-    void buildStartGrid(const GridOptions& options, const InsertionStars& stars) {
+    void buildStartGrid(const GridOptions& options, const InsertionStars& stars, const SiteBounds& box) {
         const std::size_t N = nodes.size();
         if (N == 0 || options.resolution < 0) return;
         if (options.resolution == 0 && N < 8192) return;
@@ -1609,22 +1612,6 @@ private:
             return;
         }
         const double margin = (options.extent - 1) / 2;
-        struct Box { double lo[3], hi[3]; };
-        constexpr double inf = std::numeric_limits<double>::infinity();
-        const Box empty = {{inf, inf, inf}, {-inf, -inf, -inf}};
-        const Box box = tbb::parallel_reduce(
-            tbb::blocked_range<std::size_t>(0, N, 16384), empty,
-            [&](const tbb::blocked_range<std::size_t>& r, Box b) {
-                for (std::size_t i = r.begin(); i != r.end(); ++i) {
-                    const double c[3] = {nodes[i].x, nodes[i].y, nodes[i].z};
-                    for (int d = 0; d < 3; ++d) { b.lo[d] = std::min(b.lo[d], c[d]); b.hi[d] = std::max(b.hi[d], c[d]); }
-                }
-                return b;
-            },
-            [](Box a, const Box& b) {
-                for (int d = 0; d < 3; ++d) { a.lo[d] = std::min(a.lo[d], b.lo[d]); a.hi[d] = std::max(a.hi[d], b.hi[d]); }
-                return a;
-            });
         for (int d = 0; d < 3; ++d) {
             const double span = std::max(box.hi[d] - box.lo[d], 1e-12);
             gridLo[d] = box.lo[d] - margin * span;

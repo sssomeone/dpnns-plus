@@ -34,6 +34,34 @@ double squared(const dpnn::Point& a, const dpnn::Point& b) {
     return x*x + y*y + z*z;
 }
 
+// Squared distances to distinct central sites round to the same double.
+// The branch behind the first skipped edge can contain the unique minimizer.
+void checkNearlyCoincident() {
+    constexpr double h = 0x1p-52;
+    Points sites{{-1, 0, 0}, {0, 0, 0}, {h, 0, 0}, {2*h, 0, 0}, {1, 0, 0}};
+    const Points q{{-.875, 8, 0}, {.875, 8, 0}, {0, 0, 0}, {h, 0, 0}, {2*h, 0, 0}};
+    require(squared(q[1], sites[1]) == squared(q[1], sites[2]), "Invalid rounded-distance case");
+    do {
+        dpnn::NearestNeighbor index(sites, 1);
+        require(index.size() == sites.size(), "Distinct near sites were merged");
+        const auto batch = index.query(q, false);
+        const auto ranked = index.query_knn(q, 3, false);
+        for (std::size_t i = 0; i < q.size(); ++i) {
+            std::vector<double> d;
+            for (const auto& p : sites) d.push_back(squared(p, q[i]));
+            std::sort(d.begin(), d.end());
+            const auto id = index.query(q[i]);
+            require(id < sites.size() && batch[i] == id && squared(sites[id], q[i]) == d[0],
+                    "Rounded tie hid a nearer successor");
+            const auto row = ranked.begin() + 3*i;
+            for (int j = 0; j < 3; ++j) {
+                require(row[j] < sites.size() && std::find(row, row+j, row[j]) == row+j &&
+                        squared(sites[row[j]], q[i]) == d[j], "Rounded tie in ranked search");
+            }
+        }
+    } while (std::next_permutation(sites.begin(), sites.end()));
+}
+
 // The grid has 64 cells per axis. Both x coordinates map to cell 23
 // because (nextafter(x, 0) + 0.5) rounds up. A one-sided certificate
 // at x would skip the second site even for a query exactly on that site.
@@ -127,6 +155,7 @@ void check(std::size_t n, int threads, bool flat, dpnn::GridOptions grid = {}) {
 } // namespace
 
 int main() try {
+    checkNearlyCoincident();
     rejects([] { dpnn::NearestNeighbor index(nullptr, 20, 4); });
     for (double bad : {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
         Points p(8193);
